@@ -75,6 +75,9 @@ type RuntimeInfo struct {
 
 var enableAscend bool
 
+// Enabled reports whether Ascend device initialization is enabled.
+func Enabled() bool { return enableAscend }
+
 func (dev *Devices) trimMemory(m int64) (int64, string) {
 	for i := range dev.config.Templates {
 		if m <= dev.config.Templates[i].Memory {
@@ -196,6 +199,14 @@ func (dev *Devices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool,
 		return false, nil
 	}
 
+	// A count of 0 asks for no NPU, which is how GenerateResourceRequests reads
+	// it too. Leave the container and pod as they are: no runtime class, memory,
+	// vNPU mode or template check, since the pod may land on a node without the
+	// Ascend runtime. ENPU keeps its rule of exactly one device per container.
+	if count.IsZero() && !isENPU {
+		return true, nil
+	}
+
 	reqNum := count.Value()
 	if dev.config.CommonWord == Ascend910CType && dev.config.SuperPod && !isENPU {
 		if reqNum == 1 {
@@ -250,19 +261,26 @@ func (dev *Devices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool,
 
 	trimMem := dev.config.MemoryAllocatable
 	memory, ok := ctr.Resources.Limits[corev1.ResourceName(dev.config.ResourceMemoryName)]
-	if !ok && isENPU {
+	if !ok {
 		memory, ok = ctr.Resources.Requests[corev1.ResourceName(dev.config.ResourceMemoryName)]
 	}
 	if ok {
+		if memory.Sign() < 0 {
+			return false, fmt.Errorf("%s %s is negative", dev.config.ResourceMemoryName, memory.String())
+		}
+		memVal, exact := exactInt64Quantity(memory)
+		if !exact {
+			return false, fmt.Errorf("%s %s is not a plain integer", dev.config.ResourceMemoryName, memory.String())
+		}
 		// An unspecified mode is resolved per candidate node in Fit. Preserve the
 		// exact request here because admission does not know whether the selected
 		// node uses templates or a soft-slice backend.
 		if isSoftSlice || vnpuMode == "" {
-			trimMem = memory.Value()
+			trimMem = memVal
 		} else {
-			trimMem, _ = dev.trimMemory(memory.Value())
+			trimMem, _ = dev.trimMemory(memVal)
 			if trimMem <= 0 {
-				return false, fmt.Errorf("%s %d is invalid", dev.config.ResourceMemoryName, memory.Value())
+				return false, fmt.Errorf("%s %d is invalid", dev.config.ResourceMemoryName, memVal)
 			}
 		}
 	}
@@ -319,7 +337,7 @@ func (dev *Devices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo, error) 
 	}
 	if len(nodeDevices) == 0 {
 		klog.InfoS("no gpu device found", "node", n.Name, "device annotation", anno)
-		return []*device.DeviceInfo{}, errors.New("no device found on node")
+		return []*device.DeviceInfo{}, nil
 	}
 	return nodeDevices, nil
 }
@@ -403,7 +421,21 @@ func (dev *Devices) checkType(annos map[string]string, d device.DeviceUsage, n d
 }
 
 func (dev *Devices) CheckHealth(devType string, n *corev1.Node) (bool, bool) {
-	return device.CheckHealth(devType, dev.GetResourceNames().ResourceCountName, n, n.Annotations[dev.nodeRegisterAnno])
+	// Both capabilities affect the device core budget and the cached Node
+	// used by Fit, even if the registration annotation itself did not change.
+	fingerprint := fmt.Sprintf("%q:%t:%t", n.Annotations[dev.nodeRegisterAnno], dev.nodeSupportsHamiCore(n), dev.nodeSupportsENPU(n))
+	return device.CheckHealth(devType, dev.GetResourceNames().ResourceCountName, n, fingerprint)
+}
+
+func exactInt64Quantity(q resource.Quantity) (int64, bool) {
+	if n, ok := q.AsInt64(); ok {
+		return n, true
+	}
+	n := q.Value()
+	if q.Cmp(*resource.NewQuantity(n, resource.DecimalSI)) != 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 func (dev *Devices) GenerateResourceRequests(ctr *corev1.Container) (device.ContainerDeviceRequest, error) {
@@ -439,26 +471,28 @@ func (dev *Devices) GenerateResourceRequests(ctr *corev1.Container) (device.Cont
 					klog.ErrorS(nil, "ascend device memory request is negative", "container", ctr.Name, "request", mem.String(), "device", dev.config.CommonWord)
 					return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: dev.config.CommonWord, Reason: fmt.Sprintf("memory request %s is negative", mem.String())}
 				}
-				memnums, ok := mem.AsInt64()
-				if ok {
-					// Ascend memory is in MB, so a value as large as a byte quantity such as 16Gi is a wrong-unit mistake.
-					if memnums > math.MaxInt32 {
-						klog.ErrorS(nil, "ascend device memory request is out of range; memory unit is treated as MB not Byte, so a quantity such as 16Gi is invalid, request 16384 for 16GB instead",
-							"container", ctr.Name, "request", mem.String(), "device", dev.config.CommonWord)
-						return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: dev.config.CommonWord, Reason: fmt.Sprintf("memory request %s is out of range; memory unit is treated as MB not Byte", mem.String())}
-					}
-					if dev.config.MemoryFactor > 1 {
-						rawMemnums := memnums
-						if memnums > math.MaxInt64/dev.config.MemoryFactor {
-							klog.ErrorS(nil, "ascend device memory request overflows int64 after applying memory factor; memory unit is treated as MB not Byte",
-								"container", ctr.Name, "raw", rawMemnums, "factor", dev.config.MemoryFactor)
-							return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: dev.config.CommonWord, Reason: fmt.Sprintf("memory request %d overflows int64 after applying memory factor %d", rawMemnums, dev.config.MemoryFactor)}
-						}
-						memnums *= dev.config.MemoryFactor
-						klog.V(4).Infof("Update Ascend memory request. before %d, after %d, factor %d", rawMemnums, memnums, dev.config.MemoryFactor)
-					}
-					memnum = int(memnums)
+				memnums, ok := exactInt64Quantity(mem)
+				if !ok {
+					klog.ErrorS(nil, "ascend device memory request is not a plain integer", "container", ctr.Name, "request", mem.String(), "device", dev.config.CommonWord)
+					return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: dev.config.CommonWord, Reason: fmt.Sprintf("memory request %s is not a plain integer", mem.String())}
 				}
+				// Ascend memory is in MB, so a value as large as a byte quantity such as 16Gi is a wrong-unit mistake.
+				if memnums > math.MaxInt32 {
+					klog.ErrorS(nil, "ascend device memory request is out of range; memory unit is treated as MB not Byte, so a quantity such as 16Gi is invalid, request 16384 for 16GB instead",
+						"container", ctr.Name, "request", mem.String(), "device", dev.config.CommonWord)
+					return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: dev.config.CommonWord, Reason: fmt.Sprintf("memory request %s is out of range; memory unit is treated as MB not Byte", mem.String())}
+				}
+				if dev.config.MemoryFactor > 1 {
+					rawMemnums := memnums
+					if memnums > math.MaxInt64/dev.config.MemoryFactor {
+						klog.ErrorS(nil, "ascend device memory request overflows int64 after applying memory factor; memory unit is treated as MB not Byte",
+							"container", ctr.Name, "raw", rawMemnums, "factor", dev.config.MemoryFactor)
+						return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: dev.config.CommonWord, Reason: fmt.Sprintf("memory request %d overflows int64 after applying memory factor %d", rawMemnums, dev.config.MemoryFactor)}
+					}
+					memnums *= dev.config.MemoryFactor
+					klog.V(4).Infof("Update Ascend memory request. before %d, after %d, factor %d", rawMemnums, memnums, dev.config.MemoryFactor)
+				}
+				memnum = int(memnums)
 			}
 
 			// Process Core Resources
@@ -668,6 +702,25 @@ func (dev *Devices) enpuPolicyCompatible(usage *device.DeviceUsage, pod *corev1.
 		}
 	}
 	return true
+}
+
+// placedRequestAnnotations are read from the pods already on a DIE: the mode
+// keeps hami-core and ENPU apart, and the policy, fixed at admission, keeps
+// ENPU pods with different policies apart.
+var placedRequestAnnotations = []string{
+	VNPUModeAnnotation,
+	"huawei.com/enpu-policy",
+	"huawei.com/scheduler.softShareDev.policy",
+}
+
+func (dev *Devices) PlacedRequestAnnotations() []string {
+	return placedRequestAnnotations
+}
+
+// PlacedRequestLabels is the policy label enpuPolicyOverride falls back to
+// when the pod has no policy annotation.
+func (dev *Devices) PlacedRequestLabels() []string {
+	return []string{"huawei.com/scheduler.softShareDev.policy"}
 }
 
 // softSliceModeCompatible keeps hami-core and ENPU on separate physical DIEs.
@@ -916,7 +969,9 @@ func (npu *Devices) Fit(devices []*device.DeviceUsage, request device.ContainerD
 		k.Memreq = trimmedMem
 	}
 	if vnpuMode == "" && !nodeSupportHamiCore && k.Nums > 1 && k.Memreq > 0 && k.Memreq != npu.config.MemoryAllocatable {
-		return false, nil, "vNPU not supported for multiple devices"
+		reason[common.ModeNotFit] += len(devices)
+		klog.V(4).InfoS("Node filtered: template mode cannot split memory across multiple vNPUs", "pod", klog.KObj(pod), "nums", k.Nums, "memreq", k.Memreq)
+		return false, nil, common.GenReason(reason, len(devices))
 	}
 	effectiveMode := vnpuMode
 	if effectiveMode == "" {
@@ -944,16 +999,6 @@ func (npu *Devices) Fit(devices []*device.DeviceUsage, request device.ContainerD
 		if !dev.Health {
 			reason[common.CardNotHealth]++
 			klog.V(5).InfoS(common.CardNotHealth, "pod", klog.KObj(pod), "device", dev.ID, "health", dev.Health)
-			continue
-		}
-		if isENPU && !npu.enpuPolicyCompatible(dev, pod, nodeSupportENPU) {
-			reason[common.ModeNotFit]++
-			klog.V(4).InfoS("Node filtered: ENPU scheduling policy conflicts with an existing workload", "pod", klog.KObj(pod), "device", dev.ID)
-			continue
-		}
-		if (isENPU || effectiveHamiCore) && !softSliceModeCompatible(dev, isENPU, nodeSupportHamiCore) {
-			reason[common.ModeNotFit]++
-			klog.V(4).InfoS("Node filtered: hami-core and ENPU cannot share one physical DIE", "pod", klog.KObj(pod), "device", dev.ID)
 			continue
 		}
 		_, found, numa := npu.checkType(pod.GetAnnotations(), *dev, k)
@@ -986,6 +1031,16 @@ func (npu *Devices) Fit(devices []*device.DeviceUsage, request device.ContainerD
 		if isMutex && dev.Used > 0 {
 			reason[common.ExclusiveDeviceAllocateConflict]++
 			klog.V(5).InfoS(common.ExclusiveDeviceAllocateConflict, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "used", dev.Used)
+			continue
+		}
+		if isENPU && !npu.enpuPolicyCompatible(dev, pod, nodeSupportENPU) {
+			reason[common.ModeNotFit]++
+			klog.V(4).InfoS("Node filtered: ENPU scheduling policy conflicts with an existing workload", "pod", klog.KObj(pod), "device", dev.ID)
+			continue
+		}
+		if (isENPU || effectiveHamiCore) && !softSliceModeCompatible(dev, isENPU, nodeSupportHamiCore) {
+			reason[common.ModeNotFit]++
+			klog.V(4).InfoS("Node filtered: hami-core and ENPU cannot share one physical DIE", "pod", klog.KObj(pod), "device", dev.ID)
 			continue
 		}
 		if k.Memreq > 0 {

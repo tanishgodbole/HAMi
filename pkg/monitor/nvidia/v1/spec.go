@@ -17,6 +17,7 @@ limitations under the License.
 package v1
 
 import (
+	"slices"
 	"sync/atomic"
 	"unsafe"
 )
@@ -86,8 +87,20 @@ type sharedRegionT struct {
 	unused            [4]uint64
 }
 
+// limitRefusalsOffset is where HAMi-core 1.3 keeps its per-device count of
+// allocations refused by the memory limit. It sits after sharedRegionT and an
+// 8-byte reserved field, so the struct and MinSize stay those of 1.2.
+const limitRefusalsOffset = unsafe.Sizeof(sharedRegionT{}) + 8
+
 type Spec struct {
 	sr *sharedRegionT
+	// limitRefusals is nil when the file is older than HAMi-core 1.3.
+	limitRefusals *[maxDevices]uint64
+	// exited holds the PIDs of slots to leave out of the device totals.
+	exited map[int32]struct{}
+	// procs, when frozen, replaces the live process slots.
+	procs  []shrregProcSlotT
+	frozen bool
 }
 
 func (s Spec) DeviceMax() int {
@@ -102,14 +115,61 @@ func (s Spec) DeviceNum() int {
 // the shared-memory region and may be corrupt (negative or larger than the
 // backing array); clamp it to a valid range so slicing can never panic.
 func (s Spec) activeProcs() []shrregProcSlotT {
+	if s.frozen {
+		return s.procs
+	}
 	n := min(max(int(s.sr.procnum), 0), len(s.sr.procs))
 	return s.sr.procs[:n]
+}
+
+// counted reports whether a slot's usage belongs in the device totals.
+func (s Spec) counted(status, pid int32) bool {
+	if status == 0 {
+		return false
+	}
+	_, gone := s.exited[pid]
+	return !gone
+}
+
+// BusyProcesses returns the container PIDs of the slots in use that report
+// device memory or SM utilization, the only slots that add to the totals.
+func (s Spec) BusyProcesses() []int32 {
+	var pids []int32
+	for _, p := range s.activeProcs() {
+		if p.status == 0 || p.pid <= 0 {
+			continue
+		}
+		for idx := range p.used {
+			if p.used[idx].total > 0 || p.deviceUtil[idx].smUtil > 0 {
+				pids = append(pids, p.pid)
+				break
+			}
+		}
+	}
+	return pids
+}
+
+// Snapshot returns a Spec whose device totals come from a copy of the process
+// slots in use now. Limits, UUIDs and the other fields stay live.
+func (s Spec) Snapshot() Spec {
+	return Spec{sr: s.sr, limitRefusals: s.limitRefusals, exited: s.exited, procs: slices.Clone(s.activeProcs()), frozen: true}
+}
+
+// WithoutProcesses returns a Spec whose device totals leave out the slots of
+// the given container PIDs. HAMi-core clears a slot's status when its process
+// exits normally, but not when the process ends with _exit or a signal.
+func (s Spec) WithoutProcesses(pids []int32) Spec {
+	exited := make(map[int32]struct{}, len(pids))
+	for _, pid := range pids {
+		exited[pid] = struct{}{}
+	}
+	return Spec{sr: s.sr, limitRefusals: s.limitRefusals, exited: exited, procs: s.procs, frozen: s.frozen}
 }
 
 func (s Spec) DeviceMemoryContextSize(idx int) uint64 {
 	v := uint64(0)
 	for _, p := range s.activeProcs() {
-		if p.status == 0 {
+		if !s.counted(p.status, p.pid) {
 			continue
 		}
 		v += p.used[idx].contextSize
@@ -120,7 +180,7 @@ func (s Spec) DeviceMemoryContextSize(idx int) uint64 {
 func (s Spec) DeviceMemoryModuleSize(idx int) uint64 {
 	v := uint64(0)
 	for _, p := range s.activeProcs() {
-		if p.status == 0 {
+		if !s.counted(p.status, p.pid) {
 			continue
 		}
 		v += p.used[idx].moduleSize
@@ -131,7 +191,7 @@ func (s Spec) DeviceMemoryModuleSize(idx int) uint64 {
 func (s Spec) DeviceMemoryBufferSize(idx int) uint64 {
 	v := uint64(0)
 	for _, p := range s.activeProcs() {
-		if p.status == 0 {
+		if !s.counted(p.status, p.pid) {
 			continue
 		}
 		v += p.used[idx].bufferSize
@@ -142,7 +202,7 @@ func (s Spec) DeviceMemoryBufferSize(idx int) uint64 {
 func (s Spec) DeviceMemoryOffset(idx int) uint64 {
 	v := uint64(0)
 	for _, p := range s.activeProcs() {
-		if p.status == 0 {
+		if !s.counted(p.status, p.pid) {
 			continue
 		}
 		v += p.used[idx].offset
@@ -153,7 +213,7 @@ func (s Spec) DeviceMemoryOffset(idx int) uint64 {
 func (s Spec) DeviceMemoryTotal(idx int) uint64 {
 	v := uint64(0)
 	for _, p := range s.activeProcs() {
-		if p.status == 0 {
+		if !s.counted(p.status, p.pid) {
 			continue
 		}
 		v += p.used[idx].total
@@ -164,7 +224,7 @@ func (s Spec) DeviceMemoryTotal(idx int) uint64 {
 func (s Spec) DeviceSmUtil(idx int) uint64 {
 	v := uint64(0)
 	for _, p := range s.activeProcs() {
-		if p.status == 0 {
+		if !s.counted(p.status, p.pid) {
 			continue
 		}
 		v += p.deviceUtil[idx].smUtil
@@ -203,9 +263,22 @@ func (s Spec) LastKernelTime() int64 {
 }
 
 func CastSpec(data []byte) Spec {
-	return Spec{
+	s := Spec{
 		sr: (*sharedRegionT)(unsafe.Pointer(&data[0])),
 	}
+	if uintptr(len(data)) >= limitRefusalsOffset+unsafe.Sizeof([maxDevices]uint64{}) {
+		s.limitRefusals = (*[maxDevices]uint64)(unsafe.Pointer(&data[limitRefusalsOffset]))
+	}
+	return s
+}
+
+// DeviceMemoryLimitRefusals returns how many allocations the memory limit has
+// refused on the device, and false when the file does not record it.
+func (s Spec) DeviceMemoryLimitRefusals(idx int) (uint64, bool) {
+	if s.limitRefusals == nil || idx < 0 || idx >= maxDevices {
+		return 0, false
+	}
+	return atomic.LoadUint64(&s.limitRefusals[idx]), true
 }
 
 // MinSize returns the minimum byte length data must have for CastSpec to be

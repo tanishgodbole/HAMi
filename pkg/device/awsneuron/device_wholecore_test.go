@@ -39,16 +39,16 @@ func TestInitContainerCoreMaskAccounting(t *testing.T) {
 	})}
 	always := corev1.ContainerRestartPolicyAlways
 	for _, tc := range []struct {
-		name             string
-		init             []corev1.Container
-		masks            []int64
-		reserved, steady int64
+		name     string
+		init     []corev1.Container
+		masks    []int64
+		reserved int64
 	}{
-		{name: "disjoint init and app", init: []corev1.Container{{}}, masks: []int64{0b1100, 0b0001}, reserved: 0b1101, steady: 0b0001},
-		{name: "overlapping init and app", init: []corev1.Container{{}}, masks: []int64{0b0011, 0b0001}, reserved: 0b0011, steady: 0b0001},
-		{name: "sequential inits reuse cores", init: []corev1.Container{{}, {}}, masks: []int64{0b0011, 0b0011, 0b0001}, reserved: 0b0011, steady: 0b0001},
-		{name: "sidecar before init", init: []corev1.Container{{RestartPolicy: &always}, {}}, masks: []int64{0b0001, 0b1100, 0b0010}, reserved: 0b1111, steady: 0b0011},
-		{name: "sidecar after init reuses core", init: []corev1.Container{{}, {RestartPolicy: &always}}, masks: []int64{0b0011, 0b0001, 0b0010}, reserved: 0b0011, steady: 0b0011},
+		{name: "disjoint init and app", init: []corev1.Container{{}}, masks: []int64{0b1100, 0b0001}, reserved: 0b1101},
+		{name: "overlapping init and app", init: []corev1.Container{{}}, masks: []int64{0b0011, 0b0001}, reserved: 0b0011},
+		{name: "sequential inits reuse cores", init: []corev1.Container{{}, {}}, masks: []int64{0b0011, 0b0011, 0b0001}, reserved: 0b0011},
+		{name: "sidecar before init", init: []corev1.Container{{RestartPolicy: &always}, {}}, masks: []int64{0b0001, 0b1100, 0b0010}, reserved: 0b1111},
+		{name: "sidecar after init reuses core", init: []corev1.Container{{}, {RestartPolicy: &always}}, masks: []int64{0b0011, 0b0001, 0b0010}, reserved: 0b0011},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pod := &corev1.Pod{Spec: corev1.PodSpec{InitContainers: tc.init, Containers: []corev1.Container{{}}}}
@@ -60,8 +60,6 @@ func TestInitContainerCoreMaskAccounting(t *testing.T) {
 			original := raw.DeepCopy()
 			collapsed := device.CollapseInitContainerUsage(pod, raw)[AWSNeuronDevice]
 			assert.Equal(t, collapsed[0][0].Usedcores, tc.reserved)
-			steady := device.SteadyStateDeviceUsage(pod, raw)[AWSNeuronDevice]
-			assert.Equal(t, steady[0][0].Usedcores, tc.steady)
 			assert.DeepEqual(t, raw, original)
 		})
 	}
@@ -337,12 +335,13 @@ func Test_PatchAnnotations_EmitsAllInferentia1CoreIndexes(t *testing.T) {
 
 func Test_Fit_MultiDeviceAllocationRespectsUUIDConstraints(t *testing.T) {
 	tests := []struct {
-		name         string
-		annotations  map[string]string
-		wantFit      bool
-		wantUUIDs    []string
-		wantExcluded string
-		wantReasons  []string
+		name          string
+		annotations   map[string]string
+		wantFit       bool
+		wantUUIDs     []string
+		wantExcluded  string
+		wantReasons   []string
+		notWantReason string
 	}{
 		{
 			name: "respects UUID inclusion",
@@ -365,8 +364,9 @@ func Test_Fit_MultiDeviceAllocationRespectsUUIDConstraints(t *testing.T) {
 			annotations: map[string]string{
 				AWSNeuronUseUUID: "node1-AWSNeuron-0",
 			},
-			wantFit:     false,
-			wantReasons: []string{common.CardUUIDMismatch, common.NumaNotFit},
+			wantFit:       false,
+			wantReasons:   []string{common.CardUUIDMismatch},
+			notWantReason: common.NumaNotFit,
 		},
 		{
 			name: "fails when included devices are non-contiguous",
@@ -426,6 +426,9 @@ func Test_Fit_MultiDeviceAllocationRespectsUUIDConstraints(t *testing.T) {
 				for _, r := range tt.wantReasons {
 					assert.Assert(t, strings.Contains(reason, r), "expected %s in reason: %s", r, reason)
 				}
+				if tt.notWantReason != "" {
+					assert.Assert(t, !strings.Contains(reason, tt.notWantReason), "unexpected %s in reason: %s", tt.notWantReason, reason)
+				}
 			}
 		})
 	}
@@ -434,20 +437,22 @@ func Test_Fit_MultiDeviceAllocationRespectsUUIDConstraints(t *testing.T) {
 type deviceUsageState struct {
 	used      int64
 	usedcores int64
+	unhealthy bool
 }
 
 func Test_Fit_MultiDevice(t *testing.T) {
 	dev := newNeuronBackend()
 	tests := []struct {
-		name         string
-		devices      []deviceUsageState
-		resourceName string
-		quantity     string
-		annotations  map[string]string
-		wantFit      bool
-		wantMasks    []int64
-		wantAssigned string
-		wantReason   string
+		name          string
+		devices       []deviceUsageState
+		resourceName  string
+		quantity      string
+		annotations   map[string]string
+		wantFit       bool
+		wantMasks     []int64
+		wantAssigned  string
+		wantReason    string
+		notWantReason string
 	}{
 		{
 			name: "permits partially occupied final device",
@@ -523,8 +528,27 @@ func Test_Fit_MultiDevice(t *testing.T) {
 				{used: 0, usedcores: 0},
 				{used: 1, usedcores: 8},
 			},
-			resourceName: "aws.amazon.com/neuroncore",
-			quantity:     "5",
+			resourceName:  "aws.amazon.com/neuroncore",
+			quantity:      "5",
+			annotations:   map[string]string{"hami.io/gpu-scheduler-policy": "mutex"},
+			wantFit:       false,
+			wantReason:    common.ExclusiveDeviceAllocateConflict,
+			notWantReason: common.NumaNotFit,
+		},
+		{
+			name:          "reports unhealthy devices when too few are left",
+			devices:       []deviceUsageState{{}, {unhealthy: true}},
+			resourceName:  "aws.amazon.com/neuron",
+			quantity:      "2",
+			wantFit:       false,
+			wantReason:    common.CardNotHealth,
+			notWantReason: common.NumaNotFit,
+		},
+		{
+			name:         "reports NumaNotFit when enough devices are free but not adjacent",
+			devices:      []deviceUsageState{{}, {used: 1, usedcores: 8}, {}, {used: 1, usedcores: 8}},
+			resourceName: "aws.amazon.com/neuron",
+			quantity:     "2",
 			annotations:  map[string]string{"hami.io/gpu-scheduler-policy": "mutex"},
 			wantFit:      false,
 			wantReason:   common.NumaNotFit,
@@ -538,7 +562,23 @@ func Test_Fit_MultiDevice(t *testing.T) {
 			resourceName: "aws.amazon.com/neuron",
 			quantity:     "2",
 			wantFit:      false,
-			wantReason:   common.NumaNotFit,
+			wantReason:   common.CardInsufficientCore,
+		},
+		{
+			name:          "reports devices without a free slot",
+			devices:       []deviceUsageState{{}, {used: 4, usedcores: 15}},
+			resourceName:  "aws.amazon.com/neuron",
+			quantity:      "2",
+			wantReason:    common.CardTimeSlicingExhausted,
+			notWantReason: common.NumaNotFit,
+		},
+		{
+			name:          "reports devices without a free core",
+			devices:       []deviceUsageState{{}, {used: 1, usedcores: 15}},
+			resourceName:  "aws.amazon.com/neuroncore",
+			quantity:      "8",
+			wantReason:    common.CardInsufficientCore,
+			notWantReason: common.NumaNotFit,
 		},
 	}
 
@@ -558,7 +598,7 @@ func Test_Fit_MultiDevice(t *testing.T) {
 					Used:       tt.devices[i].used,
 					Usedcores:  tt.devices[i].usedcores,
 					Type:       r.Type,
-					Health:     true,
+					Health:     !tt.devices[i].unhealthy,
 					CustomInfo: maps.Clone(r.CustomInfo),
 				}
 			}
@@ -584,6 +624,9 @@ func Test_Fit_MultiDevice(t *testing.T) {
 				if tt.wantReason != "" {
 					assert.Assert(t, strings.Contains(reason, tt.wantReason), "expected %s in reason: %s", tt.wantReason, reason)
 				}
+				if tt.notWantReason != "" {
+					assert.Assert(t, !strings.Contains(reason, tt.notWantReason), "unexpected %s in reason: %s", tt.notWantReason, reason)
+				}
 				return
 			}
 
@@ -601,4 +644,21 @@ func Test_Fit_MultiDevice(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestInitContainerMultipleAllocationsPreserveCoreMasks(t *testing.T) {
+	oldDevices, oldSupport := device.DevicesMap, maps.Clone(device.SupportDevices)
+	t.Cleanup(func() { device.DevicesMap, device.SupportDevices = oldDevices, oldSupport })
+	device.DevicesMap = map[string]device.Devices{AWSNeuronDevice: InitAWSNeuronDevice(AWSNeuronConfig{
+		ResourceCountName: "aws.amazon.com/neuron", ResourceCoreName: "aws.amazon.com/neuroncore",
+	})}
+	pod := &corev1.Pod{Spec: corev1.PodSpec{InitContainers: []corev1.Container{{}, {}}, Containers: []corev1.Container{{}}}}
+	raw := device.PodDevices{AWSNeuronDevice: {
+		{{UUID: "neuron-0", Type: AWSNeuronDevice, Usedcores: 0b0011}, {UUID: "neuron-0", Type: AWSNeuronDevice, Usedcores: 0b0110}},
+		{{UUID: "neuron-0", Type: AWSNeuronDevice, Usedcores: 0b1000}},
+		{{UUID: "neuron-0", Type: AWSNeuronDevice, Usedcores: 0b0001}},
+	}}
+	got := device.CollapseInitContainerUsage(pod, raw)[AWSNeuronDevice][0][0]
+	assert.Equal(t, got.Usedcores, int64(0b1111))
+	assert.Equal(t, got.Slots, int64(2))
 }

@@ -37,6 +37,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -537,7 +538,7 @@ func Test_configOverride(t *testing.T) {
 					LogLevel:            &logLevel1,
 				},
 				Name:                         "node-1",
-				OperatingMode:                "default",
+				OperatingMode:                nvidia.HamiCoreMode,
 				Migstrategy:                  "single",
 				FilterDevice:                 nil,
 				EnableGetPreferredAllocation: ptr(true),
@@ -550,7 +551,7 @@ func Test_configOverride(t *testing.T) {
 					LogLevel:            &logLevel2,
 				},
 				Name:                         "testnode",
-				OperatingMode:                "custom",
+				OperatingMode:                nvidia.MigMode,
 				Migstrategy:                  "mixed",
 				FilterDevice:                 nil,
 				EnableGetPreferredAllocation: ptr(true),
@@ -1413,6 +1414,72 @@ func TestLoadNvidiaDevicePluginConfigReportNodeCapacityFromEnv(t *testing.T) {
 	require.True(t, *sConfig.NvidiaConfig.ReportNodeCapacity)
 }
 
+// TestLoadNvidiaDevicePluginConfigReportNodeCapacityPerNodeOverEnv verifies
+// that a nodeconfig entry's reportnodecapacity decides for its node even when
+// REPORT_NODE_CAPACITY is set, the same precedence it has over the
+// --report-node-capacity flag.
+func TestLoadNvidiaDevicePluginConfigReportNodeCapacityPerNodeOverEnv(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		global  string
+		entry   string
+		env     string
+		want    *bool
+		chart   *bool
+		resolve bool
+	}{
+		{name: "per-node false wins over env true", entry: `"reportnodecapacity": false`, env: "true", want: ptr(false), chart: ptr(true), resolve: false},
+		{name: "per-node false wins over env 1", entry: `"reportnodecapacity": false`, env: "1", want: ptr(false), chart: ptr(true), resolve: false},
+		{name: "per-node true without env", entry: `"reportnodecapacity": true`, want: ptr(true), chart: ptr(false), resolve: true},
+		{name: "per-node null keeps env true", entry: `"reportnodecapacity": null`, env: "true", want: ptr(true), chart: ptr(true), resolve: true},
+		{name: "entry without the field keeps env true", entry: `"devicesplitcount": 10`, env: "true", want: ptr(true), chart: ptr(true), resolve: true},
+		{name: "env false sets nothing", entry: `"devicesplitcount": 10`, env: "false", want: nil, chart: ptr(false), resolve: false},
+		{name: "device config false wins over env true", global: "nvidia:\n  reportNodeCapacity: false\n", entry: `"devicesplitcount": 10`, env: "true", want: ptr(false), chart: ptr(true), resolve: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nodeName := "node-report-capacity-override"
+			previous := client.KubeClient
+			client.KubeClient = fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName}})
+			t.Cleanup(func() { client.KubeClient = previous })
+			t.Setenv(util.NodeNameEnvName, nodeName)
+			previousNodeName := util.NodeName
+			util.NodeName = nodeName
+			t.Cleanup(func() { util.NodeName = previousNodeName })
+
+			dir := t.TempDir()
+			pluginConfig := filepath.Join(dir, "plugin.yaml")
+			global := tc.global
+			if global == "" {
+				global = "{}\n"
+			}
+			require.NoError(t, os.WriteFile(pluginConfig, []byte(global), 0o600))
+			previousFile := ConfigFile
+			ConfigFile = &pluginConfig
+			t.Cleanup(func() { ConfigFile = previousFile })
+			previousPath := ConfigFilePath
+			ConfigFilePath = filepath.Join(dir, "config.json")
+			require.NoError(t, os.WriteFile(ConfigFilePath, []byte(`{"nodeconfig":[{"name":"`+nodeName+`",`+tc.entry+`}]}`), 0o600))
+			t.Cleanup(func() { ConfigFilePath = previousPath })
+			t.Setenv("REPORT_NODE_CAPACITY", tc.env)
+
+			sConfig, _, err := LoadNvidiaDevicePluginConfig()
+			require.NoError(t, err)
+			got := sConfig.NvidiaConfig.ReportNodeCapacity
+			if tc.want == nil {
+				require.Nil(t, got)
+			} else {
+				require.NotNil(t, got)
+				require.Equal(t, *tc.want, *got)
+			}
+			// tc.chart is what the CLI flag, which REPORT_NODE_CAPACITY also
+			// sets, hands to devicePluginForResource.
+			resolved := resolveReportNodeCapacity(got, tc.chart)
+			require.NotNil(t, resolved)
+			require.Equal(t, tc.resolve, *resolved)
+		})
+	}
+}
+
 // remote is a peer of hami-core and mig in the per-node ConfigMap; the device
 // plugin then mirrors it onto the lupine-server label used for discovery.
 func TestResolveOperatingMode(t *testing.T) {
@@ -1616,6 +1683,61 @@ func TestSyncLupineServerLabel(t *testing.T) {
 	})
 }
 
+func TestCgroupStatusLabels(t *testing.T) {
+	previousClient, previousNode := client.KubeClient, util.NodeName
+	t.Cleanup(func() { client.KubeClient, util.NodeName = previousClient, previousNode })
+	stale := map[string]string{nvidia.CgroupComputeLabel: nvidia.CgroupComputeTimeSlicing, nvidia.CgroupFallbackLabel: "driver-before-620"}
+	labelsOf := func(t *testing.T, name string) map[string]string {
+		t.Helper()
+		node, err := client.KubeClient.CoreV1().Nodes().Get(context.Background(), name, metav1.GetOptions{})
+		require.NoError(t, err)
+		return node.Labels
+	}
+
+	t.Run("another mode clears both labels", func(t *testing.T) {
+		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "gpu-a", Labels: maps.Clone(stale)}}
+		client.KubeClient = fake.NewSimpleClientset(node)
+		clearCgroupStatusLabels(nvidia.HamiCoreMode, node)
+		require.NotContains(t, labelsOf(t, "gpu-a"), nvidia.CgroupComputeLabel)
+		require.NotContains(t, labelsOf(t, "gpu-a"), nvidia.CgroupFallbackLabel)
+	})
+
+	t.Run("cgroup mode keeps labels for prepareCgroup", func(t *testing.T) {
+		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "gpu-b", Labels: maps.Clone(stale)}}
+		client.KubeClient = fake.NewSimpleClientset(node)
+		clearCgroupStatusLabels(nvidia.CgroupMode, node)
+		require.Equal(t, stale, labelsOf(t, "gpu-b"))
+	})
+
+	t.Run("rejected startup clears the compute label", func(t *testing.T) {
+		util.NodeName = "gpu-c"
+		client.KubeClient = fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "gpu-c", Labels: maps.Clone(stale)}})
+		(&NvidiaDevicePlugin{}).publishCgroupStatus(nvidia.CgroupStartup{Err: fmt.Errorf("no CDI")})
+		require.Empty(t, labelsOf(t, "gpu-c"))
+	})
+
+	t.Run("successful startup sets compute and clears fallback", func(t *testing.T) {
+		util.NodeName = "gpu-d"
+		client.KubeClient = fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "gpu-d", Labels: maps.Clone(stale)}})
+		(&NvidiaDevicePlugin{}).publishCgroupStatus(nvidia.CgroupStartup{Mode: nvidia.CgroupMode, Compute: nvidia.CgroupComputeMPSV3})
+		require.Equal(t, map[string]string{nvidia.CgroupComputeLabel: nvidia.CgroupComputeMPSV3}, labelsOf(t, "gpu-d"))
+	})
+
+	t.Run("rejected startup without fallback clears the fallback label", func(t *testing.T) {
+		util.NodeName = "gpu-e"
+		client.KubeClient = fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "gpu-e", Labels: maps.Clone(stale)}})
+		(&NvidiaDevicePlugin{}).publishCgroupStatus(nvidia.CgroupStartup{Err: fmt.Errorf("driver before r620")})
+		require.Empty(t, labelsOf(t, "gpu-e"))
+	})
+
+	t.Run("failed start clears compute and keeps fallback", func(t *testing.T) {
+		util.NodeName = "gpu-f"
+		client.KubeClient = fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "gpu-f", Labels: maps.Clone(stale)}})
+		(&NvidiaDevicePlugin{}).clearCgroupComputeLabel()
+		require.Equal(t, map[string]string{nvidia.CgroupFallbackLabel: "driver-before-620"}, labelsOf(t, "gpu-f"))
+	})
+}
+
 // The chart always passes --report-node-capacity explicitly (true or
 // false), so chartDefault is realistically never nil in that deployment.
 // A per-node Nodeconfig override must still survive it.
@@ -1684,7 +1806,7 @@ func TestDynamicMIGRecoveryWaitsForSnapshotAndRetriesPublication(t *testing.T) {
 	now := time.Now()
 	plugin := &NvidiaDevicePlugin{
 		confirmationNow: func() time.Time { return now },
-		operatingMode:   nvidia.MigMode, migMgr: manager,
+		operatingMode:   nvidia.MigMode, migMgr: manager, rm: noServedGPUs,
 		deviceListStrategies: strategies, cdiHandler: handler,
 		listNodePods: func() ([]*corev1.Pod, error) { return nil, nodepodinformer.ErrNotSynced },
 	}

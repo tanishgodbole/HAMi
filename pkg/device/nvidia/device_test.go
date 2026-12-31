@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -355,16 +356,6 @@ func Test_MutateAdmission_CoresValidation(t *testing.T) {
 
 func TestMutateAdmissionDefaultsExclusiveCore(t *testing.T) {
 	ptr := func(v int64) *int64 { return &v }
-	clone := func(in corev1.ResourceList) corev1.ResourceList {
-		if in == nil {
-			return nil
-		}
-		out := corev1.ResourceList{}
-		for k, v := range in {
-			out[k] = v.DeepCopy()
-		}
-		return out
-	}
 
 	defaultConfig := NvidiaConfig{
 		ResourceCountName:            "nvidia.com/gpu",
@@ -373,6 +364,8 @@ func TestMutateAdmissionDefaultsExclusiveCore(t *testing.T) {
 		ResourceCoreName:             "nvidia.com/gpucores",
 		DefaultGPUNum:                1,
 	}
+	defaultMemoryConfig := defaultConfig
+	defaultMemoryConfig.DefaultMemory = 2000
 
 	tests := []struct {
 		name             string
@@ -417,6 +410,24 @@ func TestMutateAdmissionDefaultsExclusiveCore(t *testing.T) {
 			config: defaultConfig,
 			limits: corev1.ResourceList{
 				"nvidia.com/gpu": resource.MustParse("1"),
+			},
+			wantCore:   true,
+			expectCore: 100,
+		},
+		{
+			name:   "no memory fields with a default memory stays shareable",
+			config: defaultMemoryConfig,
+			limits: corev1.ResourceList{
+				"nvidia.com/gpu": resource.MustParse("1"),
+			},
+			wantCore: false,
+		},
+		{
+			name:   "full percentage with a default memory is exclusive",
+			config: defaultMemoryConfig,
+			limits: corev1.ResourceList{
+				"nvidia.com/gpu":               resource.MustParse("1"),
+				"nvidia.com/gpumem-percentage": resource.MustParse("100"),
 			},
 			wantCore:   true,
 			expectCore: 100,
@@ -486,8 +497,8 @@ func TestMutateAdmissionDefaultsExclusiveCore(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ctr := &corev1.Container{
 				Resources: corev1.ResourceRequirements{
-					Limits:   clone(tt.limits),
-					Requests: clone(tt.requests),
+					Limits:   maps.Clone(tt.limits),
+					Requests: maps.Clone(tt.requests),
 				},
 			}
 			dev := &NvidiaGPUDevices{config: tt.config}
@@ -869,8 +880,10 @@ func Test_GetNodeDevices(t *testing.T) {
 					},
 				},
 			},
+			// Zero devices without an error, so the scheduler prunes the
+			// node's stale NVIDIA cache entry.
 			want: []*device.DeviceInfo{},
-			err:  errors.New("no gpu found on node"),
+			err:  nil,
 		},
 		{
 			name: "no annotation",
@@ -1489,7 +1502,11 @@ func TestFitQuota(t *testing.T) {
 	device.DevicesMap = make(map[string]device.Devices)
 	device.DevicesMap[NvidiaGPUDevice] = dev
 
+	// The quota manager is shared by the whole package. Leave it empty, or
+	// later Fit calls in the default namespace hit this 2048 MiB quota.
 	qm := device.NewQuotaManager()
+	qm.Reset()
+	t.Cleanup(qm.Reset)
 	qm.AddQuota(&corev1.ResourceQuota{
 		TypeMeta: metav1.TypeMeta{
 			APIVersion: "v1",
@@ -1763,6 +1780,11 @@ func TestAssertNuma(t *testing.T) {
 
 func TestCheckHealth(t *testing.T) {
 	config := NvidiaConfig{ResourceCountName: "nvidia.com/gpu"}
+
+	// InitNvidiaDevice sets the shared annotation maps only on its first call.
+	// Make that call before swapping util.HandshakeAnnos, or the nvidia key
+	// goes into the copy below and is lost when the test restores the map.
+	InitNvidiaDevice(config)
 
 	oldHandshakeAnnos := util.HandshakeAnnos
 	defer func() { util.HandshakeAnnos = oldHandshakeAnnos }()
@@ -3615,6 +3637,8 @@ func TestNodeDeleted_ClearsBookkeepingForDeletedNode(t *testing.T) {
 	dev.ReportedGPUNum["node-b"] = 2
 	dev.ReportedRegisterAnnos["node-a"] = "anno-a"
 	dev.ReportedRegisterAnnos["node-b"] = "anno-b"
+	dev.reportedTopologyAnnos["node-a"] = topologyAnnotation{value: "score-a", present: true}
+	dev.reportedTopologyAnnos["node-b"] = topologyAnnotation{value: "score-b", present: true}
 	dev.mu.Unlock()
 
 	// Delete node-a.
@@ -3628,10 +3652,13 @@ func TestNodeDeleted_ClearsBookkeepingForDeletedNode(t *testing.T) {
 	assert.Assert(t, !gpuPresent, "expected ReportedGPUNum entry for node-a to be removed")
 	_, annoPresent := dev.ReportedRegisterAnnos["node-a"]
 	assert.Assert(t, !annoPresent, "expected ReportedRegisterAnnos entry for node-a to be removed")
+	_, topologyPresent := dev.reportedTopologyAnnos["node-a"]
+	assert.Assert(t, !topologyPresent, "expected topology annotation entry for node-a to be removed")
 
 	// node-b must be untouched.
 	assert.Equal(t, dev.ReportedGPUNum["node-b"], int64(2), "ReportedGPUNum for node-b must be unchanged")
 	assert.Equal(t, dev.ReportedRegisterAnnos["node-b"], "anno-b", "ReportedRegisterAnnos for node-b must be unchanged")
+	assert.Equal(t, dev.reportedTopologyAnnos["node-b"].value, "score-b")
 }
 
 // TestNodeDeleted_IdempotentOnUnknownNode verifies that calling NodeDeleted
@@ -4478,4 +4505,35 @@ func TestFit_TopologyWithNumaBindingMIGSameCardFallback(t *testing.T) {
 		"the only card on NUMA 0 must supply both instances")
 	assert.Equal(t, result[NvidiaGPUDevice][0].UUID, "dev-0")
 	assert.Equal(t, result[NvidiaGPUDevice][1].UUID, "dev-0")
+}
+
+// TestFit_NumaBindingInsufficientCandidatesExcludesNumaNotFit verifies that
+// non-topology numa-bind does not report NumaNotFit when fewer than originReq
+// usable devices exist across the node.
+func TestFit_NumaBindingInsufficientCandidatesExcludesNumaNotFit(t *testing.T) {
+	config := NvidiaConfig{
+		ResourceCountName:            "nvidia.com/gpu",
+		ResourceMemoryName:           "nvidia.com/gpumem",
+		ResourceCoreName:             "nvidia.com/gpucores",
+		ResourceMemoryPercentageName: "nvidia.com/gpumem-percentage",
+	}
+	nv := InitNvidiaDevice(config)
+	devices := []*device.DeviceUsage{
+		{ID: "dev-0", Index: 0, Used: 1, Count: 10, Totalmem: 8192, Totalcore: 100, Type: NvidiaGPUDevice, Health: true, Numa: 0},
+		{ID: "dev-1", Index: 1, Used: 0, Count: 10, Totalmem: 8192, Totalcore: 100, Type: NvidiaGPUDevice, Health: true, Numa: 1},
+	}
+	req := device.ContainerDeviceRequest{Nums: 2, Memreq: 100, Coresreq: 10, Type: NvidiaGPUDevice}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Annotations: map[string]string{
+				NumaBind:                             "true",
+				util.GPUSchedulerPolicyAnnotationKey: util.GPUSchedulerPolicyMutex.String(),
+			},
+		},
+	}
+	fit, _, reason := nv.Fit(devices, req, pod, &device.NodeInfo{}, &device.PodDevices{})
+	assert.Equal(t, fit, false)
+	assert.Assert(t, !strings.Contains(reason, common.NumaNotFit), "unexpected NumaNotFit in reason: %s", reason)
+	assert.Assert(t, strings.Contains(reason, common.ExclusiveDeviceAllocateConflict), "expected ExclusiveDeviceAllocateConflict in reason: %s", reason)
+	assert.Assert(t, strings.Contains(reason, common.AllocatedCardsInsufficientRequest), "expected AllocatedCardsInsufficientRequest in reason: %s", reason)
 }

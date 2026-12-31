@@ -34,6 +34,7 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/util/nodelock"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/klog/v2"
 )
 
@@ -54,10 +55,11 @@ const (
 	CardAppClassMismatch  = "CardAppClassMismatch"
 )
 
+// These come from the device configuration; InitMetaxSDevice sets them.
 var (
-	MetaxResourceNameVCount  string
-	MetaxResourceNameVCore   string
-	MetaxResourceNameVMemory string
+	MetaxResourceNameVCount  = "metax-tech.com/sgpu"
+	MetaxResourceNameVCore   = "metax-tech.com/vcore"
+	MetaxResourceNameVMemory = "metax-tech.com/vmemory"
 	MetaxTopologyAware       bool
 )
 
@@ -90,6 +92,9 @@ func (sdev *MetaxSDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod)
 	count, ok := ctr.Resources.Limits[corev1.ResourceName(MetaxResourceNameVCount)]
 	if !ok {
 		return false, nil
+	}
+	if count.IsZero() {
+		return true, nil
 	}
 
 	appClass, ok := p.GetAnnotations()[MetaxSGPUAppClass]
@@ -249,25 +254,11 @@ func (sdev *MetaxSDevices) GenerateResourceRequests(ctr *corev1.Container) (devi
 	mem := int64(0)
 	memQuantity, ok := ctr.Resources.Limits[corev1.ResourceName(MetaxResourceNameVMemory)]
 	if ok {
-		if v, ok := memQuantity.AsInt64(); ok {
-			hasUnit := strings.IndexFunc(memQuantity.String(), func(c rune) bool {
-				return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-			}) >= 0
-
-			// if user not set unit, default unit is Gi
-			if hasUnit {
-				mem = v / 1024 / 1024
-			} else {
-				if v < 0 || v > math.MaxInt64/int64(MemoryFactor) {
-					klog.ErrorS(nil, "metax sgpu device memory request is out of range", "container", ctr.Name, "request", memQuantity.String())
-					return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "metax sgpu", Reason: fmt.Sprintf("memory request %s is out of range", memQuantity.String())}
-				}
-				mem = v * int64(MemoryFactor)
-			}
-			if mem < 0 {
-				klog.ErrorS(nil, "metax sgpu device memory request is out of range", "container", ctr.Name, "request", memQuantity.String())
-				return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "metax sgpu", Reason: fmt.Sprintf("memory request %s is out of range", memQuantity.String())}
-			}
+		var valid bool
+		mem, valid = memoryQuantityMiB(memQuantity)
+		if !valid {
+			klog.ErrorS(nil, "metax sgpu device memory request is out of range", "container", ctr.Name, "request", memQuantity.String())
+			return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "metax sgpu", Reason: fmt.Sprintf("memory request %s is out of range", memQuantity.String())}
 		}
 	}
 
@@ -305,6 +296,17 @@ func (sdev *MetaxSDevices) ScoreNode(node *corev1.Node, podDevices device.PodSin
 // score from ScoreNode, so the shared scheduler policy layer owns the weighting
 // and Spread-policy sign inversion.
 func (sdev *MetaxSDevices) PolicyNeutralScore() {}
+
+// PlacedRequestAnnotations are read from the pods already on a device: the
+// app class decides which pods may share it, and the QoS policy sets the
+// policy a new pod has to match.
+func (sdev *MetaxSDevices) PlacedRequestAnnotations() []string {
+	return []string{MetaxSGPUAppClass, MetaxSGPUQosPolicy}
+}
+
+func (sdev *MetaxSDevices) PlacedRequestLabels() []string {
+	return nil
+}
 
 func (sdev *MetaxSDevices) AddResourceUsage(pod *corev1.Pod, n *device.DeviceUsage, ctr *device.ContainerDevice) error {
 	n.Used++
@@ -354,21 +356,6 @@ func (mats *MetaxSDevices) Fit(devices []*device.DeviceUsage, request device.Con
 			continue
 		}
 
-		appClass := pod.GetAnnotations()[MetaxSGPUAppClass]
-		if !checkAppClass(appClass, *dev) {
-			reason[CardAppClassMismatch]++
-			klog.V(5).InfoS(CardAppClassMismatch, "pod", klog.KObj(pod), "device", dev.ID, "appClass request", appClass)
-			continue
-		}
-
-		if appClass != Online {
-			if !mats.checkDeviceQos(pod.GetAnnotations()[MetaxSGPUQosPolicy], *dev, request) {
-				reason[CardQosPolicyMismatch]++
-				klog.V(5).InfoS(CardQosPolicyMismatch, "pod", klog.KObj(pod), "device", dev.ID, "qos request", pod.GetAnnotations()[MetaxSGPUQosPolicy])
-				continue
-			}
-		}
-
 		if !device.CheckUUID(pod.GetAnnotations(), dev.ID, MetaxUseUUID, MetaxNoUseUUID, mats.CommonWord()) {
 			reason[common.CardUUIDMismatch]++
 			klog.V(5).InfoS(common.CardUUIDMismatch, "pod", klog.KObj(pod), "device", dev.ID, "current device info is:", *dev)
@@ -384,6 +371,22 @@ func (mats *MetaxSDevices) Fit(devices []*device.DeviceUsage, request device.Con
 			reason[common.ExclusiveDeviceAllocateConflict]++
 			klog.V(5).InfoS(common.ExclusiveDeviceAllocateConflict, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "used", dev.Used)
 			continue
+		}
+
+		podUses := podDeviceUses(allocated, dev.ID)
+		appClass := pod.GetAnnotations()[MetaxSGPUAppClass]
+		if !checkPodAppClass(appClass, *dev, podUses > 0) {
+			reason[CardAppClassMismatch]++
+			klog.V(5).InfoS(CardAppClassMismatch, "pod", klog.KObj(pod), "device", dev.ID, "appClass request", appClass)
+			continue
+		}
+
+		if appClass != Online {
+			if !mats.checkPodDeviceQos(pod.GetAnnotations()[MetaxSGPUQosPolicy], *dev, request, podUses) {
+				reason[CardQosPolicyMismatch]++
+				klog.V(5).InfoS(CardQosPolicyMismatch, "pod", klog.KObj(pod), "device", dev.ID, "qos request", pod.GetAnnotations()[MetaxSGPUQosPolicy])
+				continue
+			}
 		}
 
 		memreq := int64(0)
@@ -516,6 +519,37 @@ func (mats *MetaxSDevices) Fit(devices []*device.DeviceUsage, request device.Con
 	return true, map[string]device.ContainerDevices{request.Type: containerDevices}, ""
 }
 
+// memoryQuantityMiB applies the same unit interpretation to pods and quotas.
+func memoryQuantityMiB(quantity resource.Quantity) (int64, bool) {
+	v, ok := quantity.AsInt64()
+	if !ok {
+		return 0, true
+	}
+	canonical := quantity.String()
+	format := quantity.Format
+	if format == resource.DecimalExponent {
+		canonical = resource.NewQuantity(v, resource.DecimalSI).String()
+		format = resource.DecimalSI
+	}
+	hasUnit := strings.IndexFunc(canonical, func(c rune) bool {
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+	}) >= 0
+	// Kubernetes canonicalizes bare multiples of 1000 to the k suffix.
+	if hasUnit && (format != resource.DecimalSI || !strings.HasSuffix(canonical, "k")) {
+		v /= 1024 * 1024
+	} else {
+		if v < 0 || v > math.MaxInt64/int64(MemoryFactor) {
+			return 0, false
+		}
+		v *= int64(MemoryFactor)
+	}
+	return v, v >= 0
+}
+
+func (*MetaxSDevices) MemoryQuotaMiB(quantity resource.Quantity) (int64, bool) {
+	return memoryQuantityMiB(quantity)
+}
+
 func (dev *MetaxSDevices) GetResourceNames() device.ResourceNames {
 	return device.ResourceNames{
 		ResourceCountName:  MetaxResourceNameVCount,
@@ -537,6 +571,7 @@ func (sdev *MetaxSDevices) getMetaxSDevices(n corev1.Node) ([]*MetaxSDeviceInfo,
 		klog.ErrorS(err, "failed to unmarshal metax sdevices", "node", n.Name, "sdevice annotation", anno)
 		return []*MetaxSDeviceInfo{}, err
 	}
+	metaxSDevices = slices.DeleteFunc(metaxSDevices, func(d *MetaxSDeviceInfo) bool { return d == nil })
 
 	if len(metaxSDevices) == 0 {
 		klog.InfoS("no metax sgpu device found", "node", n.Name, "sdevice annotation", anno)
@@ -548,7 +583,11 @@ func (sdev *MetaxSDevices) getMetaxSDevices(n corev1.Node) ([]*MetaxSDeviceInfo,
 }
 
 func (sdev *MetaxSDevices) checkDeviceQos(reqQos string, usage device.DeviceUsage, request device.ContainerDeviceRequest) bool {
-	if usage.Used == 0 {
+	return sdev.checkPodDeviceQos(reqQos, usage, request, 0)
+}
+
+func (sdev *MetaxSDevices) checkPodDeviceQos(reqQos string, usage device.DeviceUsage, request device.ContainerDeviceRequest, podUses int64) bool {
+	if usage.Used == 0 || (podUses > 0 && len(usage.PodInfos) == 0 && usage.Used <= podUses) {
 		klog.Infof("device[%s] not use, it can switch to any qos", usage.ID)
 		return true
 	}
@@ -578,6 +617,7 @@ func (sdev *MetaxSDevices) checkDeviceQos(reqQos string, usage device.DeviceUsag
 }
 
 func (sdev *MetaxSDevices) addJitteryQos(reqQos string, devs device.PodSingleDevice) {
+	added := make(map[string]struct{})
 	for _, ctrdev := range devs {
 		for _, dev := range ctrdev {
 			if value, ok := dev.CustomInfo["QosPolicy"]; ok {
@@ -589,8 +629,11 @@ func (sdev *MetaxSDevices) addJitteryQos(reqQos string, devs device.PodSingleDev
 
 					if currentQos != expectedQos {
 						sdev.jqCache.Add(dev.UUID, expectedQos)
+						added[dev.UUID] = struct{}{}
 						klog.Infof("device[%s] add to cache, expectedQos[%s] not equal to currentQos[%s]",
 							dev.UUID, expectedQos, currentQos)
+					} else if _, ok := added[dev.UUID]; !ok {
+						sdev.jqCache.Delete(dev.UUID)
 					}
 				}
 			}
@@ -758,6 +801,31 @@ func scoreExclusiveDevices(podDevices device.PodSingleDevice, previous []*device
 }
 
 func checkAppClass(requestClass string, dev device.DeviceUsage) bool {
+	return checkPodAppClass(requestClass, dev, false)
+}
+
+// podDeviceUses counts how many earlier container allocations of the pod being
+// placed already hold the device.
+func podDeviceUses(allocated *device.PodDevices, id string) int64 {
+	if allocated == nil {
+		return 0
+	}
+	var count int64
+	for _, ctrdevs := range (*allocated)[MetaxSGPUDevice] {
+		for _, d := range ctrdevs {
+			if d.UUID == id {
+				count++
+			}
+		}
+	}
+	return count
+}
+
+// checkPodAppClass is checkAppClass for a pod that may already hold the
+// device through an earlier container. The device's PodInfos list only the
+// pods placed before this one, so that container would count as a pod of no
+// app class and turn the rest of its own pod away from the device.
+func checkPodAppClass(requestClass string, dev device.DeviceUsage, podOnDevice bool) bool {
 	if dev.Used == 0 {
 		klog.Infof("device[%s] not use, it can fit to any job", dev.ID)
 		return true
@@ -776,6 +844,14 @@ func checkAppClass(requestClass string, dev device.DeviceUsage) bool {
 
 		klog.V(5).Infof("device[%s], Pod[%d]: name[%s] AppClass[%s]",
 			dev.ID, idx, podinfo.Name, appClass)
+	}
+	if podOnDevice {
+		switch requestClass {
+		case Online:
+			devOnline = true
+		case Offline:
+			devOffline = true
+		}
 	}
 
 	klog.Infof("device[%s]: devClass [online: %v, offline: %v], requestClass [%s]",

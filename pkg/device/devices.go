@@ -242,11 +242,40 @@ type ContainerDeviceRequest struct {
 	TotalCoresreq int64
 }
 
+// ScoringResourceRequests resolves a request into the memory and cores booked by Fit.
+type ScoringResourceRequests interface {
+	ScoringResources(dev *DeviceUsage, request ContainerDeviceRequest) (memory, cores int64)
+}
+
+// PlacedRequestReader is implemented by backends that read the annotations or
+// labels of pods already on a device, to decide which pods may join it or what
+// to allocate. They are part of a placed pod's request, so they must not
+// change once the scheduler has placed the pod.
+type PlacedRequestReader interface {
+	PlacedRequestAnnotations() []string
+	PlacedRequestLabels() []string
+}
+
+// CordonAware is implemented by backends that exclude cordoned devices.
+type CordonAware interface {
+	CordonedDevices(annotations map[string]string) map[string]struct{}
+}
+
 // CoreMaskAccounting is implemented by backends whose Usedcores values are
 // bit masks rather than additive core counts.
 type CoreMaskAccounting interface {
 	AccumulateCores(used, allocated int64) int64
 	CountAllocatedCores(allocated int64) int64
+}
+
+// CoreCount returns how many cores a Usedcores or Totalcore value of a
+// devType device stands for. Backends that implement CoreMaskAccounting store
+// bit masks in these fields; the others already store counts.
+func CoreCount(devType string, cores int64) int64 {
+	if accounting, ok := GetDevices()[devType].(CoreMaskAccounting); ok {
+		return accounting.CountAllocatedCores(cores)
+	}
+	return cores
 }
 
 type ContainerDevices []ContainerDevice
@@ -341,6 +370,12 @@ func GetDevices() map[string]Devices {
 }
 
 func DecodeNodeDevices(str string) ([]*DeviceInfo, error) {
+	// An empty annotation reports an empty inventory, not a malformed one.
+	// EncodeNodeDevices writes "" for a node without devices, and device
+	// plugins such as the Hygon one publish "" when the node has no cards.
+	if str == "" {
+		return nil, nil
+	}
 	if !strings.Contains(str, OneContainerMultiDeviceSplitSymbol) {
 		return nil, fmt.Errorf("node annotation missing device separator")
 	}
@@ -468,10 +503,14 @@ func MarshalNodeDevices(dlist []*DeviceInfo) string {
 	return string(data)
 }
 
+// UnMarshalNodeDevices decodes a node registration annotation. JSON null
+// entries are dropped, so callers never get a nil *DeviceInfo.
 func UnMarshalNodeDevices(str string) ([]*DeviceInfo, error) {
 	var dlist []*DeviceInfo
-	err := json.Unmarshal([]byte(str), &dlist)
-	return dlist, err
+	if err := json.Unmarshal([]byte(str), &dlist); err != nil {
+		return dlist, err
+	}
+	return slices.DeleteFunc(dlist, func(d *DeviceInfo) bool { return d == nil }), nil
 }
 
 func EncodeContainerDevices(cd ContainerDevices) string {

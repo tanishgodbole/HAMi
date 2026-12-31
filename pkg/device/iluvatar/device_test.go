@@ -36,7 +36,29 @@ import (
 	"k8s.io/klog/v2"
 )
 
+func TestEnabled(t *testing.T) {
+	previous := enableIluvatar
+	t.Cleanup(func() { enableIluvatar = previous })
+	fs := flag.NewFlagSet(t.Name(), flag.ContinueOnError)
+	ParseConfig(fs)
+	for _, value := range []string{"true", "false"} {
+		if err := fs.Set("enable-iluvatar", value); err != nil {
+			t.Fatal(err)
+		}
+		if Enabled() != (value == "true") {
+			t.Fatalf("Enabled() does not match enable-iluvatar=%s", value)
+		}
+	}
+}
+
 func TestCheckHealth(t *testing.T) {
+	// CheckHealth remembers each node's register annotation for the whole
+	// process. Forget these nodes before and after the test, or a second run
+	// (go test -count=2) sees them as already registered.
+	for _, name := range []string{"iluvatar-health-count", "iluvatar-health-mem", "iluvatar-health-core"} {
+		device.ForgetRegisteredDevices("MR-V100", name)
+		t.Cleanup(func() { device.ForgetRegisteredDevices("MR-V100", name) })
+	}
 	dev := &IluvatarDevices{
 		config: IluvatarConfig{
 			CommonWord:         "MR-V100",
@@ -1359,4 +1381,75 @@ func TestInitIluvatarDevice(t *testing.T) {
 		assert.Equal(t, device.SupportDevices["MR-V100-test"], "hami.io/MR-V100-test-devices-allocated")
 		assert.Equal(t, util.HandshakeAnnos["MR-V100-test"], "hami.io/node-handshake-MR-V100-test")
 	})
+}
+
+// The API server copies limits into requests before admission and defaults the
+// patched pod again afterwards, but defaulting never overwrites a request that
+// is already set. Extended resources must have equal requests and limits, so a
+// rewritten core limit has to be mirrored into the request, or the API server
+// rejects the pod with "must be equal to <core> limit".
+func Test_MutateAdmissionKeepsCoreRequestInSync(t *testing.T) {
+	dev := IluvatarDevices{
+		config: IluvatarConfig{
+			CommonWord:         "MR-V100",
+			ChipName:           "MR-V100",
+			ResourceCountName:  "iluvatar.ai/MR-V100-vgpu",
+			ResourceMemoryName: "iluvatar.ai/MR-V100.vMem",
+			ResourceCoreName:   "iluvatar.ai/MR-V100.vCore",
+		},
+	}
+	core := corev1.ResourceName("iluvatar.ai/MR-V100.vCore")
+
+	// The pod asks for two cards and 50% of a card's cores. Defaulting has
+	// already copied that 50 into the request.
+	submitted := corev1.ResourceList{
+		"iluvatar.ai/MR-V100-vgpu": *resource.NewQuantity(2, resource.DecimalSI),
+		core:                       *resource.NewQuantity(50, resource.DecimalSI),
+	}
+	ctr := &corev1.Container{Resources: corev1.ResourceRequirements{
+		Limits:   submitted.DeepCopy(),
+		Requests: submitted.DeepCopy(),
+	}}
+	if _, err := dev.MutateAdmission(ctr, &corev1.Pod{}); err != nil {
+		t.Fatalf("MutateAdmission() error = %v", err)
+	}
+	limit, request := ctr.Resources.Limits[core], ctr.Resources.Requests[core]
+	assert.Equal(t, "200", limit.String())
+	assert.Equal(t, limit.String(), request.String(), "core request must match the rewritten limit")
+
+	// Without a core request the API server defaults one from the new limit,
+	// so admission must not invent one.
+	ctr = &corev1.Container{Resources: corev1.ResourceRequirements{
+		Limits: corev1.ResourceList{
+			"iluvatar.ai/MR-V100-vgpu": *resource.NewQuantity(2, resource.DecimalSI),
+		},
+		Requests: corev1.ResourceList{
+			"iluvatar.ai/MR-V100-vgpu": *resource.NewQuantity(2, resource.DecimalSI),
+		},
+	}}
+	if _, err := dev.MutateAdmission(ctr, &corev1.Pod{}); err != nil {
+		t.Fatalf("MutateAdmission() error = %v", err)
+	}
+	if _, ok := ctr.Resources.Requests[core]; ok {
+		t.Error("admission added a core request although the pod set none")
+	}
+}
+
+// An empty inventory is a valid answer: the scheduler then drops the node's
+// cached devices instead of keeping them as it does on a decode error.
+func TestGetNodeDevicesEmptyInventory(t *testing.T) {
+	dev := IluvatarDevices{}
+	for _, encoded := range []string{":"} {
+		got, err := dev.GetNodeDevices(corev1.Node{ObjectMeta: metav1.ObjectMeta{
+			Name:        "node-empty",
+			Annotations: map[string]string{dev.nodeRegisterAnno: encoded},
+		}})
+		assert.NilError(t, err, "annotation %q", encoded)
+		assert.Equal(t, len(got), 0)
+	}
+	_, err := dev.GetNodeDevices(corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Name:        "node-invalid",
+		Annotations: map[string]string{dev.nodeRegisterAnno: "invalid"},
+	}})
+	assert.Assert(t, err != nil)
 }

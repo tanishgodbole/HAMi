@@ -53,7 +53,7 @@ func initReplayDevices(t *testing.T) {
 			DefaultGPUNum:                1,
 		},
 	}
-	assert.NilError(t, config.InitDevicesWithConfig(sConfig))
+	assert.NilError(t, initTestDevices(t, sConfig))
 }
 
 func replayQuotaUsage(s *Scheduler, namespace, resourceName string) int64 {
@@ -96,6 +96,7 @@ func newTerminatingAllocatedPod(uid, name, namespace string) *corev1.Pod {
 // holds its devices, so it must land in the cache; dropping it made its GPU
 // look free and allowed overcommit.
 func Test_onAddPod_TerminatingPodReplayedIntoEmptyCache(t *testing.T) {
+	resetQuotaManager(t)
 	initReplayDevices(t)
 	s := NewScheduler()
 	pod := newTerminatingAllocatedPod("replay-add-uid", "long-graceful-add", "replay-add-ns")
@@ -114,6 +115,7 @@ func Test_onAddPod_TerminatingPodReplayedIntoEmptyCache(t *testing.T) {
 
 // The periodic resync delivers the same situation as an update.
 func Test_onUpdatePod_TerminatingPodMissingFromCache(t *testing.T) {
+	resetQuotaManager(t)
 	initReplayDevices(t)
 	s := NewScheduler()
 	pod := newTerminatingAllocatedPod("replay-update-uid", "long-graceful-update", "replay-update-ns")
@@ -128,11 +130,66 @@ func Test_onUpdatePod_TerminatingPodMissingFromCache(t *testing.T) {
 	assert.Equal(t, replayQuotaUsage(s, pod.Namespace, "hami.io/gpucores"), int64(100))
 }
 
+func TestTerminatingPodScopeChangeUpdatesQuota(t *testing.T) {
+	resetQuotaManager(t)
+	initReplayDevices(t)
+	for _, event := range []string{"add", "update"} {
+		t.Run(event, func(t *testing.T) {
+			s := NewScheduler()
+			pod := newTerminatingAllocatedPod("scope-change-"+event, "scope-change", "scope-change-"+event)
+			pod.DeletionTimestamp = nil
+			pod.Spec.NodeName = "node1"
+			pod.Spec.Containers = []corev1.Container{{Name: "worker", Image: "example"}}
+			quota := &corev1.ResourceQuota{
+				ObjectMeta: metav1.ObjectMeta{Name: "deadline-quota", Namespace: pod.Namespace},
+				Spec: corev1.ResourceQuotaSpec{
+					Hard:   corev1.ResourceList{"limits.hami.io/gpumem": resource.MustParse("20000")},
+					Scopes: []corev1.ResourceQuotaScope{corev1.ResourceQuotaScopeTerminating},
+				},
+			}
+			s.quotaManager.AddQuota(quota)
+			t.Cleanup(func() { s.onDelPod(pod); s.quotaManager.DelQuota(quota) })
+			s.onAddPod(pod)
+			// The API server marks the bound pod for graceful deletion first.
+			deleting := pod.DeepCopy()
+			deadline := metav1.NewTime(time.Now().Add(time.Hour))
+			deleting.DeletionTimestamp = &deadline
+			deleting.DeletionGracePeriodSeconds = new(int64(3600))
+			s.onUpdatePod(pod, deleting)
+
+			// A later Pod update may set a previously unset active deadline.
+			updated := deleting.DeepCopy()
+			updated.Spec.ActiveDeadlineSeconds = new(int64(60))
+			if event == "add" {
+				s.onAddPod(updated)
+				s.onAddPod(updated)
+			} else {
+				s.onUpdatePod(deleting, updated)
+				s.onUpdatePod(updated, updated)
+			}
+			candidate := updated.DeepCopy()
+			candidate.UID = "candidate"
+			candidate.Name = "candidate"
+			candidate.DeletionTimestamp = nil
+			candidate.DeletionGracePeriodSeconds = nil
+			candidate.Spec.NodeName = ""
+			assert.Equal(t, s.quotaManager.FitQuotaForPod(candidate, 1, 0, nvidia.NvidiaGPUDevice), false,
+				"the deleting pod still consumes the deadline-scoped quota")
+			assert.Equal(t, s.quotaManager.FitQuotaForPod(candidate, 0, 0, nvidia.NvidiaGPUDevice), true,
+				"repeated events must not double-count the pod")
+			s.onDelPod(updated)
+			assert.Equal(t, s.quotaManager.FitQuotaForPod(candidate, 20000, 0, nvidia.NvidiaGPUDevice), true,
+				"deletion releases the scoped quota")
+		})
+	}
+}
+
 // An informer delete notification is only an identity signal. The final Pod
 // object may no longer carry the scheduler annotations that were present when
 // its allocation was cached, so cleanup must use the UID-keyed PodManager
 // entry instead of depending on the delete object's annotations.
 func Test_onDelPod_CleansCachedAllocationWithoutAnnotations(t *testing.T) {
+	resetQuotaManager(t)
 	initReplayDevices(t)
 	s := NewScheduler()
 	pod := newTerminatingAllocatedPod(
@@ -160,6 +217,7 @@ func Test_onDelPod_CleansCachedAllocationWithoutAnnotations(t *testing.T) {
 }
 
 func Test_onDelPod_CleansAnnotationlessTombstoneAndIsIdempotent(t *testing.T) {
+	resetQuotaManager(t)
 	initReplayDevices(t)
 	s := NewScheduler()
 	pod := newTerminatingAllocatedPod(
@@ -187,6 +245,7 @@ func Test_onDelPod_CleansAnnotationlessTombstoneAndIsIdempotent(t *testing.T) {
 }
 
 func Test_onDelPod_AnnotationlessOldUIDDoesNotDeleteReplacement(t *testing.T) {
+	resetQuotaManager(t)
 	initReplayDevices(t)
 	s := NewScheduler()
 	oldPod := newTerminatingAllocatedPod(
@@ -314,64 +373,6 @@ func Test_onAddPod_ReportsUndecodableAllocationWithMismatchedAssignment(t *testi
 	}
 }
 
-func Test_onUpdatePod_ReportsUndecodableInitShrink(t *testing.T) {
-	initReplayDevices(t)
-	recorder := record.NewFakeRecorder(1)
-	s := NewScheduler()
-	s.eventRecorder = recorder
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			UID: "shrink-event-uid", Name: "shrink-event", Namespace: "default",
-			Annotations: map[string]string{util.AssignedNodeAnnotations: "node1"},
-		},
-		Spec: corev1.PodSpec{
-			NodeName:       "node1",
-			InitContainers: []corev1.Container{{Name: "init"}},
-			Containers:     []corev1.Container{{Name: "app"}},
-		},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning},
-	}
-	validDevices := device.PodDevices{nvidia.NvidiaGPUDevice: device.PodSingleDevice{
-		{{UUID: "GPU0", Type: nvidia.NvidiaGPUDevice, Usedmem: 20000, Usedcores: 10}},
-		{{UUID: "GPU0", Type: nvidia.NvidiaGPUDevice, Usedmem: 10000, Usedcores: 5}},
-	}}
-	maps.Copy(pod.Annotations, device.EncodePodDevices(device.SupportDevices, validDevices))
-	t.Cleanup(func() { s.onDelPod(pod) })
-	s.onAddPod(pod)
-	before, ok := s.podManager.GetPod(pod)
-	require.True(t, ok)
-
-	updated := pod.DeepCopy()
-	updated.Status.InitContainerStatuses = []corev1.ContainerStatus{{
-		Name: "init", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0}},
-	}}
-	updated.Annotations[device.SupportDevices[nvidia.NvidiaGPUDevice]] = "GPU0,NVIDIA,20000:;"
-	s.onUpdatePod(pod, updated)
-
-	select {
-	case event := <-recorder.Events:
-		assert.Assert(t, strings.Contains(event, EventReasonAllocationDecodeFailed), "event: %q", event)
-		assert.Assert(t, strings.Contains(event, "node1"), "event: %q", event)
-	case <-time.After(time.Second):
-		t.Fatal("expected allocation decode failure event")
-	}
-	after, ok := s.podManager.GetPod(pod)
-	require.True(t, ok)
-	require.False(t, after.InitContainerResourceReleased)
-	require.Equal(t, before.Devices, after.Devices)
-	require.Equal(t, int64(20000), replayQuotaUsage(s, pod.Namespace, "hami.io/gpumem"))
-
-	// A later valid event must still be able to perform the one-time release.
-	repaired := updated.DeepCopy()
-	maps.Copy(repaired.Annotations, device.EncodePodDevices(device.SupportDevices, validDevices))
-	s.onUpdatePod(updated, repaired)
-	after, ok = s.podManager.GetPod(pod)
-	require.True(t, ok)
-	require.True(t, after.InitContainerResourceReleased)
-	require.Equal(t, device.SteadyStateDeviceUsage(repaired, validDevices), after.Devices)
-	require.Equal(t, int64(10000), replayQuotaUsage(s, pod.Namespace, "hami.io/gpumem"))
-}
-
 // Unrelated Pod events must not wait for allocation or NUMA refit operations.
 func TestPodWithoutAssignmentDoesNotWaitForAllocLock(t *testing.T) {
 	initReplayDevices(t)
@@ -429,6 +430,7 @@ func TestPodWithoutAssignmentDoesNotWaitForAllocLock(t *testing.T) {
 
 // Terminal events must remove cached reservations even if annotations are gone.
 func TestPodTerminatedWithoutAssignmentRemovesCachedUsage(t *testing.T) {
+	resetQuotaManager(t)
 	initReplayDevices(t)
 	for _, event := range []string{"add", "update"} {
 		for _, phase := range []corev1.PodPhase{corev1.PodSucceeded, corev1.PodFailed} {
@@ -469,6 +471,7 @@ func TestPodTerminatedWithoutAssignmentRemovesCachedUsage(t *testing.T) {
 }
 
 func TestPodReplayRestoresInitContainerUsage(t *testing.T) {
+	resetQuotaManager(t)
 	initReplayDevices(t)
 	always := corev1.ContainerRestartPolicyAlways
 	allocation := func(uuid string, memory, cores int64) device.ContainerDevices {
@@ -486,19 +489,18 @@ func TestPodReplayRestoresInitContainerUsage(t *testing.T) {
 		statuses []corev1.ContainerStatus
 		rows     device.PodSingleDevice
 		want     map[string]usage
-		released bool
 	}{
 		{
 			name: "completed init on app GPU", init: []corev1.Container{{Name: "init"}},
 			statuses: []corev1.ContainerStatus{succeeded("init")},
 			rows:     device.PodSingleDevice{allocation("GPU0", 20000, 60), allocation("GPU0", 4000, 10)},
-			want:     map[string]usage{"GPU0": {4000, 10, 1}}, released: true,
+			want:     map[string]usage{"GPU0": {20000, 60, 1}},
 		},
 		{
 			name: "completed init on another GPU", init: []corev1.Container{{Name: "init"}},
 			statuses: []corev1.ContainerStatus{succeeded("init")},
 			rows:     device.PodSingleDevice{allocation("GPU0", 20000, 60), allocation("GPU1", 4000, 10)},
-			want:     map[string]usage{"GPU1": {4000, 10, 1}}, released: true,
+			want:     map[string]usage{"GPU0": {20000, 60, 1}, "GPU1": {4000, 10, 1}},
 		},
 		{
 			name:     "completed init with running sidecar",
@@ -507,13 +509,13 @@ func TestPodReplayRestoresInitContainerUsage(t *testing.T) {
 			rows: device.PodSingleDevice{
 				allocation("GPU0", 2000, 5), allocation("GPU0", 20000, 60), allocation("GPU0", 4000, 10),
 			},
-			want: map[string]usage{"GPU0": {6000, 15, 2}}, released: true,
+			want: map[string]usage{"GPU0": {22000, 65, 2}},
 		},
 		{
 			name: "completed init is the only GPU consumer", init: []corev1.Container{{Name: "init"}},
 			statuses: []corev1.ContainerStatus{succeeded("init")},
 			rows:     device.PodSingleDevice{allocation("GPU0", 20000, 60), {}},
-			want:     map[string]usage{}, released: true,
+			want:     map[string]usage{"GPU0": {20000, 60, 1}},
 		},
 		{
 			name: "init status missing", init: []corev1.Container{{Name: "init"}},
@@ -525,14 +527,14 @@ func TestPodReplayRestoresInitContainerUsage(t *testing.T) {
 			name: "legacy layout after completed init", init: []corev1.Container{{Name: "init"}},
 			statuses: []corev1.ContainerStatus{succeeded("init")},
 			rows:     device.PodSingleDevice{allocation("GPU0", 4000, 10)},
-			want:     map[string]usage{"GPU0": {4000, 10, 1}}, released: true,
+			want:     map[string]usage{"GPU0": {4000, 10, 1}},
 		},
 		{
 			name:     "legacy layout with sidecar after completed init",
 			init:     []corev1.Container{{Name: "sidecar", RestartPolicy: &always}, {Name: "init"}},
 			statuses: []corev1.ContainerStatus{succeeded("init")},
 			rows:     device.PodSingleDevice{allocation("GPU0", 4000, 10)},
-			want:     map[string]usage{"GPU0": {4000, 10, 1}}, released: true,
+			want:     map[string]usage{"GPU0": {4000, 10, 1}},
 		},
 		{
 			name: "init failed", init: []corev1.Container{{Name: "init"}},
@@ -607,11 +609,8 @@ func TestPodReplayRestoresInitContainerUsage(t *testing.T) {
 					} else {
 						s.onAddPod(pod)
 					}
-					pi, ok := s.podManager.GetPod(pod)
+					_, ok := s.podManager.GetPod(pod)
 					require.True(t, ok)
-					if pi.InitContainerResourceReleased != tc.released {
-						t.Errorf("init resources released = %t, want %t", pi.InitContainerResourceReleased, tc.released)
-					}
 					_, nodes, _, err := s.getNodesUsage(nil, nil)
 					require.NoError(t, err)
 					for _, dl := range (*nodes)["node1"].Devices.DeviceLists {
@@ -631,28 +630,13 @@ func TestPodReplayRestoresInitContainerUsage(t *testing.T) {
 						t.Errorf("quota fit = %t with restored usage %d", fit, wantMemory)
 					}
 				}
-				if tc.released {
-					// A re-add of an older annotation must preserve an already
-					// released reservation, including a subsequent NUMA refit.
-					refitted := device.PodDevices{nvidia.NvidiaGPUDevice: {
-						{{UUID: "GPU1", Type: nvidia.NvidiaGPUDevice, Usedmem: 8000, Usedcores: 20, Slots: 1}},
-					}}
-					oldDevices, ok := s.podManager.ReplacePodDevices(pod, refitted)
-					require.True(t, ok)
-					s.quotaManager.ReplaceUsage(pod, oldDevices, refitted)
-					s.onAddPod(pod)
-					s.onUpdatePod(pod.DeepCopy(), pod)
-					pi, ok := s.podManager.GetPod(pod)
-					require.True(t, ok)
-					require.Equal(t, refitted, pi.Devices)
-					require.Equal(t, int64(8000), replayQuotaUsage(s, pod.Namespace, "hami.io/gpumem"))
-				}
 			})
 		}
 	}
 }
 
 func TestInformerReplayRestoresSchedulingCapacity(t *testing.T) {
+	resetQuotaManager(t)
 	initReplayDevices(t)
 	s := NewScheduler()
 	pod := &corev1.Pod{
@@ -691,11 +675,11 @@ func TestInformerReplayRestoresSchedulingCapacity(t *testing.T) {
 		ID: "node1", Node: &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node1"}},
 		Devices: map[string][]device.DeviceInfo{nvidia.NvidiaGPUDevice: {
 			{ID: "GPU0", Type: nvidia.NvidiaGPUDevice, DeviceVendor: nvidia.NvidiaGPUDevice,
-				Count: 10, Devmem: 24000, Devcore: 100, Health: true},
+				Count: 10, Devmem: 30000, Devcore: 100, Health: true},
 		}},
 	})
-	// An existing running pod is delivered by the initial LIST, without any
-	// later status update to trigger the normal init-container release path.
+	// An existing running pod is delivered by the initial LIST; its init peak
+	// remains reserved for the pod's lifetime.
 	s.kubeClient = fake.NewClientset(pod)
 	previousClient := client.KubeClient
 	client.KubeClient = s.kubeClient
@@ -728,7 +712,7 @@ func TestInformerReplayRestoresSchedulingCapacity(t *testing.T) {
 	t.Cleanup(func() { s.onDelPod(pending) })
 	result, err := s.Filter(extenderv1.ExtenderArgs{Pod: pending, NodeNames: &[]string{"node1"}})
 	require.NoError(t, err)
-	require.NotNil(t, result.NodeNames, "completed init usage must not block a 10000 MiB request: %v", result.FailedNodes)
+	require.NotNil(t, result.NodeNames, "10000 MiB request should fit alongside 20000 MiB peak on 30000 MiB GPU: %v", result.FailedNodes)
 	require.Equal(t, []string{"node1"}, *result.NodeNames)
 	stored, err := s.kubeClient.CoreV1().Pods(pending.Namespace).Get(context.Background(), pending.Name, metav1.GetOptions{})
 	require.NoError(t, err)
@@ -739,5 +723,5 @@ func TestInformerReplayRestoresSchedulingCapacity(t *testing.T) {
 	require.Len(t, allocated[nvidia.NvidiaGPUDevice][0], 1)
 	require.Equal(t, "GPU0", allocated[nvidia.NvidiaGPUDevice][0][0].UUID)
 	require.Equal(t, int64(10000), allocated[nvidia.NvidiaGPUDevice][0][0].Usedmem)
-	require.Equal(t, int64(14000), replayQuotaUsage(s, pod.Namespace, "hami.io/gpumem"))
+	require.Equal(t, int64(30000), replayQuotaUsage(s, pod.Namespace, "hami.io/gpumem"))
 }

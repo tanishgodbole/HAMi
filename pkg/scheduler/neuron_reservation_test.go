@@ -29,12 +29,14 @@ import (
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/awsneuron"
+	"github.com/Project-HAMi/HAMi/pkg/device/common"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/policy"
 	"github.com/Project-HAMi/HAMi/pkg/util"
 	"github.com/Project-HAMi/HAMi/pkg/util/client"
 )
 
 func TestFilterNeuronInitReservationPreservesCoreMasks(t *testing.T) {
+	resetQuotaManager(t)
 	oldDevices, oldSupport, oldClient := device.DevicesMap, maps.Clone(device.SupportDevices), client.KubeClient
 	t.Cleanup(func() {
 		device.DevicesMap, device.SupportDevices, client.KubeClient = oldDevices, oldSupport, oldClient
@@ -116,7 +118,7 @@ func TestFilterNeuronInitReservationPreservesCoreMasks(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, result.NodeNames == nil || len(*result.NodeNames) == 0)
 
-	// Only the completed init container's exclusive cores become available.
+	// Completed init containers retain their peak core-mask reservation for the pod's lifetime.
 	completed := stored.DeepCopy()
 	completed.Spec.NodeName = node.Name
 	completed.Status.InitContainerStatuses = []corev1.ContainerStatus{{Name: "init", State: corev1.ContainerState{
@@ -125,20 +127,18 @@ func TestFilterNeuronInitReservationPreservesCoreMasks(t *testing.T) {
 	s.onUpdatePod(stored, completed)
 	pi, ok = s.podManager.GetPod(completed)
 	require.True(t, ok)
-	require.Equal(t, int64(0b0001), pi.Devices[awsneuron.AWSNeuronDevice][0][0].Usedcores)
-	require.Equal(t, int64(2), replayQuotaUsage(s, pod.Namespace, "aws.amazon.com/neuroncore"))
+	require.Equal(t, int64(0b1101), pi.Devices[awsneuron.AWSNeuronDevice][0][0].Usedcores)
+	require.Equal(t, int64(4), replayQuotaUsage(s, pod.Namespace, "aws.amazon.com/neuroncore"))
 	result, err = s.Filter(extenderv1.ExtenderArgs{Pod: follower, NodeNames: &names})
 	require.NoError(t, err)
-	require.Equal(t, &names, result.NodeNames)
-	followerInfo, ok := s.podManager.GetPod(follower)
-	require.True(t, ok)
-	require.Equal(t, int64(0b0100), followerInfo.Devices[awsneuron.AWSNeuronDevice][0][0].Usedcores)
+	require.True(t, result.NodeNames == nil || len(*result.NodeNames) == 0)
 	s.onDelPod(completed)
 	s.onDelPod(completed)
-	require.Equal(t, int64(2), replayQuotaUsage(s, pod.Namespace, "aws.amazon.com/neuroncore"))
+	require.Equal(t, int64(1), replayQuotaUsage(s, pod.Namespace, "aws.amazon.com/neuroncore"))
 }
 
 func TestNeuronInitReservationQuota(t *testing.T) {
+	resetQuotaManager(t)
 	oldDevices, oldSupport := device.DevicesMap, maps.Clone(device.SupportDevices)
 	t.Cleanup(func() { device.DevicesMap, device.SupportDevices = oldDevices, oldSupport })
 	device.DevicesMap = map[string]device.Devices{awsneuron.AWSNeuronDevice: awsneuron.InitAWSNeuronDevice(awsneuron.AWSNeuronConfig{
@@ -180,7 +180,7 @@ func TestNeuronInitReservationQuota(t *testing.T) {
 				util.NodeSchedulerPolicyBinpack.String(), nil, util.DeviceScoringWeights{})
 			require.Equal(t, tc.fit, result.score != nil, "reason: %s", result.reason)
 			if !tc.fit {
-				require.Equal(t, "AWS NeuronCore quota exceeded", result.reason)
+				require.Equal(t, common.GenReason(map[string]int{common.ResourceQuotaNotFit: 1}, 1), result.reason)
 			}
 		})
 	}

@@ -17,7 +17,9 @@ package scheduler
 
 import (
 	"fmt"
+	"maps"
 	"math/bits"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -37,9 +39,15 @@ import (
 )
 
 func viewStatus(usage NodeUsage) {
-	klog.V(5).Info("devices status")
+	// Check the level first: the arguments are built even when the line is
+	// not written, and this runs for every device of every node in Filter.
+	klogV := klog.V(5)
+	if !klogV.Enabled() {
+		return
+	}
+	klogV.Info("devices status")
 	for _, val := range usage.Devices.DeviceLists {
-		klog.V(5).InfoS("device status", "device id", val.Device.ID, "device detail", val)
+		klogV.InfoS("device status", "device id", val.Device.ID, "device detail", val)
 	}
 }
 
@@ -57,11 +65,40 @@ func deviceTypeMatches(availableType, requestedType string) bool {
 func getNodeResources(list NodeUsage, t string) []*device.DeviceUsage {
 	l := []*device.DeviceUsage{}
 	for _, val := range list.Devices.DeviceLists {
+		// One model name can contain another, like MR-V100 and MR-V100A.
+		if val.Device.DeviceVendor != "" && val.Device.DeviceVendor != t {
+			continue
+		}
 		if deviceTypeMatches(val.Device.Type, t) {
 			l = append(l, val.Device)
 		}
 	}
 	return l
+}
+
+// Device IDs come from independent vendor registrations and are only unique
+// within a backend. Keep the vendor in every scheduler lookup and usage key.
+type deviceKey struct {
+	vendor string
+	id     string
+}
+
+func keyForDevice(d *device.DeviceUsage) deviceKey {
+	vendor := d.DeviceVendor
+	if vendor == "" {
+		vendor = d.Type // Older node records may omit devicevendor.
+	}
+	return deviceKey{vendor: vendor, id: d.ID}
+}
+
+func matchesDevice(d *device.DeviceUsage, vendor, id string) bool {
+	if d.ID != id {
+		return false
+	}
+	if d.DeviceVendor != "" {
+		return d.DeviceVendor == vendor
+	}
+	return deviceTypeMatches(d.Type, vendor)
 }
 
 func isMIGRequest(request device.ContainerDeviceRequest, devices []*device.DeviceUsage, pod *corev1.Pod) bool {
@@ -127,7 +164,7 @@ func fitInDevices(node *NodeUsage, requests device.ContainerDeviceRequests, pod 
 		for idx, val := range tmpDevs[k.Type] {
 			targetIdx := -1
 			for nidx, v := range node.Devices.DeviceLists {
-				if v.Device.ID == val.UUID {
+				if matchesDevice(v.Device, k.Type, val.UUID) {
 					targetIdx = nidx
 					break
 				}
@@ -236,51 +273,77 @@ type peakUsageSnapshot struct {
 	used      int64
 	usedcores int64
 	usedmem   int64
+	// mig preserves fragmented MIG placements. Used/cores/mem alone cannot
+	// describe which slices are taken, so successive scoreNode calls on a
+	// shared NodeUsage would otherwise reuse the same placement.
+	mig []device.MigAllocation
 }
 
-func snapshotPeakUsage(devices policy.DeviceUsageList) map[string]peakUsageSnapshot {
-	peakUsage := make(map[string]peakUsageSnapshot)
+func snapshotPeakUsage(devices policy.DeviceUsageList) map[deviceKey]peakUsageSnapshot {
+	peakUsage := make(map[deviceKey]peakUsageSnapshot)
 	for _, dl := range devices.DeviceLists {
-		peakUsage[dl.Device.ID] = peakUsageSnapshot{
+		peakUsage[keyForDevice(dl.Device)] = peakUsageSnapshot{
 			used:      dl.Device.Used,
 			usedcores: dl.Device.Usedcores,
 			usedmem:   dl.Device.Usedmem,
+			mig:       slices.Clone(dl.Device.MigAllocationsInUse),
 		}
 	}
 	return peakUsage
 }
 
-func updatePeakUsage(peakUsage map[string]peakUsageSnapshot, nodeCopy *NodeUsage) {
+// peakCores merges the core usage of two scheduling phases on one device.
+// Core-mask backends union the masks, since the phases can hold different
+// core IDs. Other backends keep the larger count.
+func peakCores(dev *device.DeviceUsage, a, b int64) int64 {
+	if accounting, ok := device.GetDevices()[dev.DeviceVendor].(device.CoreMaskAccounting); ok {
+		return accounting.AccumulateCores(a, b)
+	}
+	return max(a, b)
+}
+
+func updatePeakUsage(peakUsage map[deviceKey]peakUsageSnapshot, nodeCopy *NodeUsage) {
 	for _, dl := range nodeCopy.Devices.DeviceLists {
-		id := dl.Device.ID
-		p, ok := peakUsage[id]
+		key := keyForDevice(dl.Device)
+		p, ok := peakUsage[key]
 		if !ok {
-			peakUsage[id] = peakUsageSnapshot{
+			peakUsage[key] = peakUsageSnapshot{
 				used:      dl.Device.Used,
 				usedcores: dl.Device.Usedcores,
 				usedmem:   dl.Device.Usedmem,
+				mig:       slices.Clone(dl.Device.MigAllocationsInUse),
 			}
 			continue
 		}
+		grew := false
 		if dl.Device.Used > p.used {
 			p.used = dl.Device.Used
+			grew = true
 		}
-		if dl.Device.Usedcores > p.usedcores {
-			p.usedcores = dl.Device.Usedcores
+		prevCores := p.usedcores
+		p.usedcores = peakCores(dl.Device, p.usedcores, dl.Device.Usedcores)
+		if p.usedcores != prevCores {
+			grew = true
 		}
 		if dl.Device.Usedmem > p.usedmem {
 			p.usedmem = dl.Device.Usedmem
+			grew = true
 		}
-		peakUsage[id] = p
+		// Keep the MIG layout from the snapshot that raised occupancy, and
+		// otherwise prefer denser placement sets from concurrent init peaks.
+		if grew || len(dl.Device.MigAllocationsInUse) > len(p.mig) {
+			p.mig = slices.Clone(dl.Device.MigAllocationsInUse)
+		}
+		peakUsage[key] = p
 	}
 }
 
-func applyPeakUsage(node *NodeUsage, appNodeCopy *NodeUsage, peakUsage map[string]peakUsageSnapshot) {
+func applyPeakUsage(node *NodeUsage, appNodeCopy *NodeUsage, peakUsage map[deviceKey]peakUsageSnapshot) {
 	for _, dl := range node.Devices.DeviceLists {
-		id := dl.Device.ID
+		key := keyForDevice(dl.Device)
 		var appDev *device.DeviceUsage
 		for _, adl := range appNodeCopy.Devices.DeviceLists {
-			if adl.Device.ID == id {
+			if keyForDevice(adl.Device) == key {
 				appDev = adl.Device
 				break
 			}
@@ -288,25 +351,31 @@ func applyPeakUsage(node *NodeUsage, appNodeCopy *NodeUsage, peakUsage map[strin
 		finalUsed := int64(0)
 		finalCores := int64(0)
 		finalMem := int64(0)
+		var mig []device.MigAllocation
 		if appDev != nil {
 			finalUsed = appDev.Used
 			finalCores = appDev.Usedcores
 			finalMem = appDev.Usedmem
+			mig = slices.Clone(appDev.MigAllocationsInUse)
 		}
-		if p, ok := peakUsage[id]; ok {
+		if p, ok := peakUsage[key]; ok {
 			if p.used > finalUsed {
 				finalUsed = p.used
 			}
-			if p.usedcores > finalCores {
-				finalCores = p.usedcores
-			}
+			finalCores = peakCores(dl.Device, finalCores, p.usedcores)
 			if p.usedmem > finalMem {
 				finalMem = p.usedmem
+			}
+			// Init-container peaks live only in peakUsage; keep their MIG
+			// occupancy when it is denser than the surviving app copy.
+			if len(p.mig) > len(mig) {
+				mig = slices.Clone(p.mig)
 			}
 		}
 		dl.Device.Used = finalUsed
 		dl.Device.Usedcores = finalCores
 		dl.Device.Usedmem = finalMem
+		dl.Device.MigAllocationsInUse = mig
 	}
 }
 
@@ -334,7 +403,7 @@ func sidecarInitIndexes(task *corev1.Pod) map[int]struct{} {
 	return idx
 }
 
-func allocateInitContainers(appNodeCopy *NodeUsage, nodeID string, resourceReqs device.PodDeviceRequests, task *corev1.Pod, nodeInfo *device.NodeInfo, allocTypes map[string]struct{}, sidecarIdx map[int]struct{}, numInitContainers int, peakUsage map[string]peakUsageSnapshot, weights util.DeviceScoringWeights) (device.PodDevices, bool, string) {
+func allocateInitContainers(appNodeCopy *NodeUsage, nodeID string, resourceReqs device.PodDeviceRequests, task *corev1.Pod, nodeInfo *device.NodeInfo, allocTypes map[string]struct{}, sidecarIdx map[int]struct{}, numInitContainers int, peakUsage map[deviceKey]peakUsageSnapshot, weights util.DeviceScoringWeights) (device.PodDevices, bool, string) {
 	initAllocs := make(device.PodDevices)
 
 	for i, req := range resourceReqs {
@@ -356,7 +425,7 @@ func allocateInitContainers(appNodeCopy *NodeUsage, nodeID string, resourceReqs 
 			}
 			updatePeakUsage(peakUsage, appNodeCopy)
 		} else {
-			nodeCopy := appNodeCopy.DeepCopy()
+			nodeCopy := appNodeCopy.copyForScoring()
 			fit, reason := fitInDevices(nodeCopy, req, task, nodeInfo, &initAllocs, weights)
 			if !fit {
 				klog.V(4).InfoS("Init container does not fit",
@@ -459,7 +528,7 @@ func (s *Scheduler) scoreNode(nodeID string, node *NodeUsage, resourceReqs devic
 	numInitContainers := len(task.Spec.InitContainers)
 	sidecarIdx := sidecarInitIndexes(task)
 
-	appNodeCopy := node.DeepCopy()
+	appNodeCopy := node.copyForScoring()
 
 	score := policy.NodeScore{
 		NodeID:  nodeID,
@@ -489,7 +558,7 @@ func (s *Scheduler) scoreNode(nodeID string, node *NodeUsage, resourceReqs devic
 	}
 	if cores := neuronReservedCores(task, score.Devices[awsneuron.AWSNeuronDevice]); cores > 0 &&
 		!s.quotaManager.FitQuotaForPod(task, 0, cores, awsneuron.AWSNeuronDevice) {
-		return nodeScoreResult{reason: "AWS NeuronCore quota exceeded"}
+		return nodeScoreResult{reason: common.GenReason(map[string]int{common.ResourceQuotaNotFit: 1}, 1)}
 	}
 
 	applyPeakUsage(node, appNodeCopy, peakUsage)
@@ -517,6 +586,14 @@ func (s *Scheduler) calcScore(nodes *map[string]*NodeUsage, resourceReqs device.
 }
 
 func (s *Scheduler) calcScoreWithOptions(nodes *map[string]*NodeUsage, resourceReqs device.PodDeviceRequests, task *corev1.Pod, failedNodes map[string]string, recordEvents bool, detailedFailureReason bool) (*policy.NodeScoreList, error) {
+	return s.calcScoreFiltered(nodes, resourceReqs, task, failedNodes, recordEvents, detailedFailureReason, false)
+}
+
+func (s *Scheduler) calcScoreFiltered(nodes *map[string]*NodeUsage, resourceReqs device.PodDeviceRequests, task *corev1.Pod, failedNodes map[string]string, recordEvents bool, detailedFailureReason bool, skipHardTopology bool) (*policy.NodeScoreList, error) {
+	return s.calcScoreFilteredView(nodes, resourceReqs, task, failedNodes, recordEvents, detailedFailureReason, skipHardTopology, nil)
+}
+
+func (s *Scheduler) calcScoreFilteredView(nodes *map[string]*NodeUsage, resourceReqs device.PodDeviceRequests, task *corev1.Pod, failedNodes map[string]string, recordEvents bool, detailedFailureReason bool, skipHardTopology bool, view *topologyView) (*policy.NodeScoreList, error) {
 	deviceScoringWeights, err := util.GetDeviceScoringWeightsByPod(task)
 	if err != nil {
 		return nil, err
@@ -529,20 +606,54 @@ func (s *Scheduler) calcScoreWithOptions(nodes *map[string]*NodeUsage, resourceR
 		NodeList: make([]*policy.NodeScore, 0),
 	}
 
+	failureReason := make(map[string][]string)
 	superpodCtx := s.prepareSuperpodContext(task, userNodePolicy)
+	// Only a pod under the superpod policy needs the list of nodes offered to
+	// the filter, so other pods do not pay for it.
+	var candidates []string
+	if superpodCtx != nil {
+		candidates = slices.Collect(maps.Keys(*nodes))
+	}
 	if err := s.applySuperpodFilter(superpodCtx, task, nodes, failedNodes); err != nil {
 		return nil, err
 	}
+	// The superpod filter rejects nodes before scoreNode runs, so add its
+	// reasons here to have them in the FilteringFailed event too.
+	for _, nodeID := range candidates {
+		if _, kept := (*nodes)[nodeID]; kept {
+			continue
+		}
+		for reasonType := range common.ParseReason(failedNodes[nodeID]) {
+			failureReason[reasonType] = append(failureReason[reasonType], nodeID)
+		}
+	}
+	if superpodCtx != nil {
+		res.SuperpodTotal = superpodCtx.totalPods
+	}
 
-	// Soft/hard topology rules for this pod. The plan is nil, and both calls
-	// then do nothing, unless the pod opted in and belongs to a group.
-	topoPlan := s.topologyPlanFor(task)
-	s.applyTopologyFilter(topoPlan, task, nodes, failedNodes, recordEvents)
+	var topoPlan *topologyPlan
+	if !skipHardTopology {
+		// Soft/hard topology rules for this pod. The plan is nil, and both calls
+		// then do nothing, unless the pod opted in and belongs to a group.
+		if view == nil {
+			view = s.topologySnapshot()
+		}
+		topoPlan = s.topologyPlanForView(task, view)
+		s.applyTopologyFilter(topoPlan, task, nodes, failedNodes, recordEvents)
+		// claimLease is separate from recordEvents inside the gang filter. Live
+		// Filter is currently the only caller with recordEvents=true; simulation
+		// and preemption keep both false so they never write Domain Lease claims.
+		if err := s.applyTopologyGangFilter(topoPlan, task, resourceReqs, nodes, failedNodes, recordEvents, recordEvents); err != nil {
+			// Waiting for gang members is retryable. Returning it here keeps the
+			// candidate nodes out of FailedNodes.
+			return nil, err
+		}
+		s.applyTopologyGangHoldView(task, nodes, failedNodes, recordEvents, view)
+	}
 
 	wg := sync.WaitGroup{}
 	fitNodesMutex := sync.Mutex{}
 	failedNodesMutex := sync.Mutex{}
-	failureReason := make(map[string][]string)
 	errCh := make(chan error, len(*nodes))
 
 	for nodeID, node := range *nodes {
@@ -570,7 +681,9 @@ func (s *Scheduler) calcScoreWithOptions(nodes *map[string]*NodeUsage, resourceR
 			default:
 				if superpodCtx != nil {
 					currentNode := s.currentNode(nodeID, node.Node)
+					previousScore := result.score.Score
 					result.score.Score = applySuperpodRackBoost(superpodCtx, currentNode, nodeID, result.score.Score, userNodePolicy)
+					result.score.Breakdown.RackBoost += (result.score.Score - previousScore)
 				}
 				fitNodesMutex.Lock()
 				res.NodeList = append(res.NodeList, result.score)
@@ -584,8 +697,24 @@ func (s *Scheduler) calcScoreWithOptions(nodes *map[string]*NodeUsage, resourceR
 	s.applyTaintTolerationScore(&res, task)
 	s.applyTopologyScore(topoPlan, task, &res)
 
-	if recordEvents && len(res.NodeList) == 0 {
-		s.recordFilteringFailures(task, failureReason)
+	if recordEvents {
+		for _, ns := range res.NodeList {
+			klog.V(4).InfoS("node score breakdown",
+				"pod", klog.KObj(task),
+				"node", ns.NodeID,
+				"policy", res.Policy,
+				"score", ns.Score,
+				"usage", ns.Breakdown.Usage,
+				"device", ns.Breakdown.Device,
+				"nodeAffinity", ns.Breakdown.NodeAffinity,
+				"rackBoost", ns.Breakdown.RackBoost,
+				"taintToleration", ns.Breakdown.TaintToleration,
+				"topology", ns.Breakdown.Topology,
+			)
+		}
+		if len(res.NodeList) == 0 {
+			s.recordFilteringFailures(task, failureReason)
+		}
 	}
 
 	var errorsSlice []error

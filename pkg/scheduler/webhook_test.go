@@ -20,7 +20,10 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"maps"
 	"net/http"
+	"os"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -38,10 +41,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/amd"
 	"github.com/Project-HAMi/HAMi/pkg/device/ascend"
 	"github.com/Project-HAMi/HAMi/pkg/device/awsneuron"
 	"github.com/Project-HAMi/HAMi/pkg/device/cambricon"
+	"github.com/Project-HAMi/HAMi/pkg/device/enflame"
 	"github.com/Project-HAMi/HAMi/pkg/device/hygon"
+	"github.com/Project-HAMi/HAMi/pkg/device/metax"
+	"github.com/Project-HAMi/HAMi/pkg/device/mthreads"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/device/remotegpu"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
@@ -123,7 +130,7 @@ func TestPodHasNodeName(t *testing.T) {
 		},
 	}
 
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := initTestDevices(t, sConfig); err != nil {
 		klog.Fatalf("Failed to initialize devices with config: %v", err)
 	}
 	// create a Pod object
@@ -200,7 +207,7 @@ func TestPodHasDifferentScheduler(t *testing.T) {
 		},
 	}
 
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := initTestDevices(t, sConfig); err != nil {
 		klog.Fatalf("Failed to initialize devices with config: %v", err)
 	}
 
@@ -258,6 +265,7 @@ func TestPodHasDifferentScheduler(t *testing.T) {
 }
 
 func TestFitResourceQuota(t *testing.T) {
+	resetQuotaManager(t)
 	config.SchedulerName = "hami-scheduler"
 
 	sConfig := &config.Config{
@@ -273,7 +281,7 @@ func TestFitResourceQuota(t *testing.T) {
 		},
 	}
 
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := initTestDevices(t, sConfig); err != nil {
 		klog.Fatalf("Failed to initialize devices with config: %v", err)
 	}
 
@@ -562,6 +570,7 @@ func addQuota(t *testing.T, qm *device.QuotaManager, ns, resourceName, limit str
 // A quota scoped to one PriorityClass used to be skipped, so admission let
 // pods of that class past its limit.
 func TestFitResourceQuotaScopedQuota(t *testing.T) {
+	resetQuotaManager(t)
 	config.SchedulerName = "hami-scheduler"
 	sConfig := &config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
@@ -573,7 +582,7 @@ func TestFitResourceQuotaScopedQuota(t *testing.T) {
 			MemoryFactor:                 1,
 		},
 	}
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := initTestDevices(t, sConfig); err != nil {
 		t.Fatalf("failed to initialize devices: %v", err)
 	}
 
@@ -617,6 +626,7 @@ func TestFitResourceQuotaScopedQuota(t *testing.T) {
 // Quota used to be checked for NVIDIA only, so a namespace limit on any other
 // vendor's memory or cores was silently ignored.
 func TestFitResourceQuotaNonNvidia(t *testing.T) {
+	resetQuotaManager(t)
 	config.SchedulerName = "hami-scheduler"
 
 	sConfig := &config.Config{
@@ -641,7 +651,7 @@ func TestFitResourceQuotaNonNvidia(t *testing.T) {
 			MemoryFactor: 2,
 		},
 	}
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := initTestDevices(t, sConfig); err != nil {
 		t.Fatalf("failed to initialize devices: %v", err)
 	}
 
@@ -720,8 +730,219 @@ func TestFitResourceQuotaNonNvidia(t *testing.T) {
 	}
 }
 
+// AMD requests cores as a percentage of a GPU while the quota counts compute
+// units, so admission must not compare the two.
+func TestFitResourceQuotaAMDCoresAreNotComparedAsPercent(t *testing.T) {
+	resetQuotaManager(t)
+	if err := initTestDevices(t, &config.Config{
+		AMDGPUConfig: amd.AMDConfig{
+			ResourceCountName:  "amd.com/gpu",
+			ResourceMemoryName: "amd.com/gpumem",
+			ResourceCoreName:   "amd.com/gpucores",
+		},
+	}); err != nil {
+		t.Fatalf("failed to initialize devices: %v", err)
+	}
+
+	qm := device.NewQuotaManager()
+	addQuota(t, qm, "amd-cores", "amd.com/gpucores", "64")
+	addQuota(t, qm, "amd-mem", "amd.com/gpumem", "8000")
+	addQuota(t, qm, "amd-cores-zero", "amd.com/gpucores", "0")
+	qm.Quotas["amd-cores-one-left"] = &device.DeviceQuota{
+		"amd.com/gpucores": &device.Quota{Used: 63, Limit: 64, LimitSet: true},
+	}
+	qm.Quotas["amd-cores-used-up"] = &device.DeviceQuota{
+		"amd.com/gpucores": &device.Quota{Used: 64, Limit: 64, LimitSet: true},
+	}
+	qm.Quotas["amd-mem-over"] = &device.DeviceQuota{
+		"amd.com/gpumem": &device.Quota{Used: 9000, Limit: 8000, LimitSet: true},
+	}
+
+	amdPod := func(ns string, limits corev1.ResourceList) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "amd-pod", Namespace: ns},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{
+					Name:      "container1",
+					Resources: corev1.ResourceRequirements{Limits: limits},
+				}},
+			},
+		}
+	}
+
+	testCases := []struct {
+		name string
+		pod  *corev1.Pod
+		fit  bool
+	}{
+		{
+			name: "default of 100 percent is not 100 compute units",
+			pod:  amdPod("amd-cores", corev1.ResourceList{"amd.com/gpu": resource.MustParse("1")}),
+			fit:  true,
+		},
+		{
+			name: "explicit percentage above the compute unit limit",
+			pod: amdPod("amd-cores", corev1.ResourceList{
+				"amd.com/gpu":      resource.MustParse("1"),
+				"amd.com/gpucores": resource.MustParse("80"),
+			}),
+			fit: true,
+		},
+		{
+			name: "one compute unit left may be enough",
+			pod:  amdPod("amd-cores-one-left", corev1.ResourceList{"amd.com/gpu": resource.MustParse("1")}),
+			fit:  true,
+		},
+		{
+			name: "core quota used up",
+			pod:  amdPod("amd-cores-used-up", corev1.ResourceList{"amd.com/gpu": resource.MustParse("1")}),
+			fit:  false,
+		},
+		{
+			name: "core quota of 0 blocks all usage",
+			pod:  amdPod("amd-cores-zero", corev1.ResourceList{"amd.com/gpu": resource.MustParse("1")}),
+			fit:  false,
+		},
+		{
+			name: "memory within quota",
+			pod: amdPod("amd-mem", corev1.ResourceList{
+				"amd.com/gpu":    resource.MustParse("1"),
+				"amd.com/gpumem": resource.MustParse("4000"),
+			}),
+			fit: true,
+		},
+		{
+			name: "memory over quota is still denied",
+			pod: amdPod("amd-mem", corev1.ResourceList{
+				"amd.com/gpu":    resource.MustParse("1"),
+				"amd.com/gpumem": resource.MustParse("9000"),
+			}),
+			fit: false,
+		},
+		{
+			name: "no memory request in a namespace already over its memory quota",
+			pod:  amdPod("amd-mem-over", corev1.ResourceList{"amd.com/gpu": resource.MustParse("1")}),
+			fit:  false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := fitResourceQuota(tc.pod); (err == nil) != tc.fit {
+				t.Errorf("fitResourceQuota() error = %v, want fit %v", err, tc.fit)
+			}
+		})
+	}
+}
+
+// Metax sGPU online pods are charged 0 cores in Fit and AddResourceUsage, so
+// admission must not deny them against the vcore quota while still enforcing
+// memory quota and offline/normal core quotas.
+func TestFitResourceQuotaMetaxOnlineDoesNotChargeCores(t *testing.T) {
+	resetQuotaManager(t)
+	if err := initTestDevices(t, &config.Config{
+		MetaxConfig: metax.MetaxConfig{
+			ResourceCountName:   "metax-tech.com/gpu",
+			ResourceVCountName:  "metax-tech.com/sgpu",
+			ResourceVCoreName:   "metax-tech.com/vcore",
+			ResourceVMemoryName: "metax-tech.com/vmemory",
+		},
+	}); err != nil {
+		t.Fatalf("failed to initialize devices: %v", err)
+	}
+
+	qm := device.NewQuotaManager()
+	addQuota(t, qm, "metax-cores-tight", "metax-tech.com/vcore", "50")
+	addQuota(t, qm, "metax-cores-zero", "metax-tech.com/vcore", "0")
+	addQuota(t, qm, "metax-mem", "metax-tech.com/vmemory", "8")
+	qm.Quotas["metax-mem-over"] = &device.DeviceQuota{
+		"metax-tech.com/vmemory": &device.Quota{Used: 9 * metax.MemoryFactor, Limit: 8 * metax.MemoryFactor, LimitSet: true},
+	}
+
+	metaxPod := func(ns, appClass string, limits corev1.ResourceList) *corev1.Pod {
+		var annos map[string]string
+		if appClass != "" {
+			annos = map[string]string{metax.MetaxSGPUAppClass: appClass}
+		}
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "metax-pod", Namespace: ns, Annotations: annos},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{
+					Name:      "container1",
+					Resources: corev1.ResourceRequirements{Limits: limits},
+				}},
+			},
+		}
+	}
+
+	testCases := []struct {
+		name string
+		pod  *corev1.Pod
+		fit  bool
+	}{
+		{
+			name: "online pod with default vcore fits tight core quota",
+			pod:  metaxPod("metax-cores-tight", metax.Online, corev1.ResourceList{"metax-tech.com/sgpu": resource.MustParse("1")}),
+			fit:  true,
+		},
+		{
+			name: "online pod with explicit vcore fits tight core quota",
+			pod: metaxPod("metax-cores-tight", metax.Online, corev1.ResourceList{
+				"metax-tech.com/sgpu":  resource.MustParse("1"),
+				"metax-tech.com/vcore": resource.MustParse("80"),
+			}),
+			fit: true,
+		},
+		{
+			name: "online pod fits zero core quota",
+			pod:  metaxPod("metax-cores-zero", metax.Online, corev1.ResourceList{"metax-tech.com/sgpu": resource.MustParse("1")}),
+			fit:  true,
+		},
+		{
+			name: "offline pod is still checked against core quota",
+			pod:  metaxPod("metax-cores-tight", metax.Offline, corev1.ResourceList{"metax-tech.com/sgpu": resource.MustParse("1")}),
+			fit:  false,
+		},
+		{
+			name: "normal pod is still checked against core quota",
+			pod:  metaxPod("metax-cores-tight", "", corev1.ResourceList{"metax-tech.com/sgpu": resource.MustParse("1")}),
+			fit:  false,
+		},
+		{
+			name: "online pod within memory quota",
+			pod: metaxPod("metax-mem", metax.Online, corev1.ResourceList{
+				"metax-tech.com/sgpu":    resource.MustParse("1"),
+				"metax-tech.com/vmemory": resource.MustParse("4"),
+			}),
+			fit: true,
+		},
+		{
+			name: "online pod over memory quota is still denied",
+			pod: metaxPod("metax-mem", metax.Online, corev1.ResourceList{
+				"metax-tech.com/sgpu":    resource.MustParse("1"),
+				"metax-tech.com/vmemory": resource.MustParse("16"),
+			}),
+			fit: false,
+		},
+		{
+			name: "online pod with no memory request in namespace already over memory quota is denied",
+			pod:  metaxPod("metax-mem-over", metax.Online, corev1.ResourceList{"metax-tech.com/sgpu": resource.MustParse("1")}),
+			fit:  false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := fitResourceQuota(tc.pod); (err == nil) != tc.fit {
+				t.Errorf("fitResourceQuota() error = %v, want fit %v", err, tc.fit)
+			}
+		})
+	}
+}
+
 func TestFitResourceQuotaAWSNeuronCoreRequest(t *testing.T) {
-	if err := config.InitDevicesWithConfig(&config.Config{AWSNeuronConfig: awsneuron.AWSNeuronConfig{
+	resetQuotaManager(t)
+	if err := initTestDevices(t, &config.Config{AWSNeuronConfig: awsneuron.AWSNeuronConfig{
 		ResourceCountName: "aws.amazon.com/neuron",
 		ResourceCoreName:  "aws.amazon.com/neuroncore",
 	}}); err != nil {
@@ -757,6 +978,7 @@ func TestFitResourceQuotaAWSNeuronCoreRequest(t *testing.T) {
 
 // A pod asking for two MLUs consumes twice the per-device memory.
 func TestFitResourceQuotaCountsEveryDevice(t *testing.T) {
+	resetQuotaManager(t)
 	config.SchedulerName = "hami-scheduler"
 
 	sConfig := &config.Config{
@@ -774,7 +996,7 @@ func TestFitResourceQuotaCountsEveryDevice(t *testing.T) {
 			ResourceCoreName:   "cambricon.com/mlu.smlu.vcore",
 		},
 	}
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := initTestDevices(t, sConfig); err != nil {
 		t.Fatalf("failed to initialize devices: %v", err)
 	}
 
@@ -808,7 +1030,7 @@ func TestFitResourceQuotaAllowsZeroCount(t *testing.T) {
 			MemoryFactor:                 1,
 		},
 	}
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := initTestDevices(t, sConfig); err != nil {
 		t.Fatalf("failed to initialize devices: %v", err)
 	}
 
@@ -834,6 +1056,7 @@ func TestFitResourceQuotaAllowsZeroCount(t *testing.T) {
 // Ascend applies a configurable factor to the memory it records, so the limit
 // has to be raised by the same factor or pods that are within quota get denied.
 func TestFitResourceQuotaAscendMemoryFactor(t *testing.T) {
+	resetQuotaManager(t)
 	config.SchedulerName = "hami-scheduler"
 
 	fs := flag.NewFlagSet("ascend-quota-test", flag.ContinueOnError)
@@ -868,7 +1091,7 @@ func TestFitResourceQuotaAscendMemoryFactor(t *testing.T) {
 			}},
 		},
 	}
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := initTestDevices(t, sConfig); err != nil {
 		t.Fatalf("failed to initialize devices: %v", err)
 	}
 	if _, ok := device.GetDevices()["Ascend910B"]; !ok {
@@ -932,7 +1155,7 @@ func TestNonGPUPodAllowedAdmission(t *testing.T) {
 		},
 	}
 
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := initTestDevices(t, sConfig); err != nil {
 		klog.Fatalf("Failed to initialize devices with config: %v", err)
 	}
 
@@ -1053,7 +1276,7 @@ func TestSchedulerNameEmptyNoOverwrite(t *testing.T) {
 		},
 	}
 
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := initTestDevices(t, sConfig); err != nil {
 		klog.Fatalf("Failed to initialize devices with config: %v", err)
 	}
 
@@ -1129,6 +1352,7 @@ func TestSchedulerNameEmptyNoOverwrite(t *testing.T) {
 }
 
 func TestFitResourceQuota_InitContainerPeakSequence(t *testing.T) {
+	resetQuotaManager(t)
 	config.SchedulerName = "hami-scheduler"
 	sConfig := &config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
@@ -1142,7 +1366,7 @@ func TestFitResourceQuota_InitContainerPeakSequence(t *testing.T) {
 			MemoryFactor:                 1,
 		},
 	}
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := initTestDevices(t, sConfig); err != nil {
 		t.Fatalf("Failed to initialize devices with config: %v", err)
 	}
 
@@ -1227,6 +1451,7 @@ func TestFitResourceQuota_InitContainerPeakSequence(t *testing.T) {
 }
 
 func TestFitResourceQuota_SidecarOrdering(t *testing.T) {
+	resetQuotaManager(t)
 	config.SchedulerName = "hami-scheduler"
 	sConfig := &config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
@@ -1240,7 +1465,7 @@ func TestFitResourceQuota_SidecarOrdering(t *testing.T) {
 			MemoryFactor:                 1,
 		},
 	}
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := initTestDevices(t, sConfig); err != nil {
 		t.Fatalf("Failed to initialize devices with config: %v", err)
 	}
 
@@ -1780,7 +2005,7 @@ func gpuPodWithAnnotations(annotations map[string]string) *corev1.Pod {
 // against the webhook directly, so it needs no cluster.
 func TestForgedAllocationAnnotationsDenied(t *testing.T) {
 	config.SchedulerName = "hami-scheduler"
-	if err := config.InitDevicesWithConfig(&config.Config{
+	if err := initTestDevices(t, &config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
 			ResourceCountName: "hami.io/gpu", ResourceMemoryName: "hami.io/gpumem",
 			ResourceCoreName: "hami.io/gpucores", DefaultGPUNum: 1,
@@ -1793,8 +2018,14 @@ func TestForgedAllocationAnnotationsDenied(t *testing.T) {
 		util.AssignedNodeAnnotations,
 		util.BindTimeAnnotations,
 		util.DeviceBindPhase,
+		util.AssignedTimeAnnotations,
+		util.AllocationIDAnnotation,
+		nvidia.MigAllocationsAnnotation,
 		device.InRequestDevices[nvidia.NvidiaGPUDevice],
 		device.SupportDevices[nvidia.NvidiaGPUDevice],
+		remotegpu.LupineServerAnno,
+		remotegpu.ServerDevicesAnno,
+		remotegpu.VisibleDevicesAnnoPrefix + "main",
 	} {
 		t.Run(key, func(t *testing.T) {
 			resp := admitPod(t, gpuPodWithAnnotations(map[string]string{key: "forged"}))
@@ -1898,8 +2129,14 @@ func TestPatchedAllocationAnnotationsDenied(t *testing.T) {
 		util.AssignedNodeAnnotations,
 		util.BindTimeAnnotations,
 		util.DeviceBindPhase,
+		util.AssignedTimeAnnotations,
+		util.AllocationIDAnnotation,
+		nvidia.MigAllocationsAnnotation,
 		device.InRequestDevices[nvidia.NvidiaGPUDevice],
 		device.SupportDevices[nvidia.NvidiaGPUDevice],
+		remotegpu.LupineServerAnno,
+		remotegpu.ServerDevicesAnno,
+		remotegpu.VisibleDevicesAnnoPrefix + "main",
 	} {
 		t.Run(key, func(t *testing.T) {
 			oldPod := scheduledGPUPod("hami-scheduler", nil)
@@ -1946,6 +2183,43 @@ func TestSchedulerOwnedAnnotationRewriteDenied(t *testing.T) {
 		}
 	})
 
+	t.Run("rewrite remote gpu visible devices", func(t *testing.T) {
+		visKey := remotegpu.VisibleDevicesAnnoPrefix + "worker"
+		oldPod := scheduledGPUPod("hami-scheduler", map[string]string{visKey: "0"})
+		newPod := scheduledGPUPod("hami-scheduler", map[string]string{visKey: "0,1"})
+		if resp := updatePod(t, oldPod, newPod, "kubernetes-admin"); resp.Allowed {
+			t.Fatal("rewriting remote-gpu visible devices was allowed")
+		}
+	})
+
+	t.Run("drop remote gpu visible devices", func(t *testing.T) {
+		visKey := remotegpu.VisibleDevicesAnnoPrefix + "worker"
+		oldPod := scheduledGPUPod("hami-scheduler", map[string]string{visKey: "0"})
+		newPod := scheduledGPUPod("hami-scheduler", nil)
+		if resp := updatePod(t, oldPod, newPod, "kubernetes-admin"); resp.Allowed {
+			t.Fatal("dropping remote-gpu visible devices was allowed")
+		}
+	})
+
+	t.Run("unchanged remote gpu visible devices allows unrelated update", func(t *testing.T) {
+		visKey := remotegpu.VisibleDevicesAnnoPrefix + "worker"
+		oldPod := scheduledGPUPod("hami-scheduler", map[string]string{visKey: "0"})
+		newPod := scheduledGPUPod("hami-scheduler", map[string]string{visKey: "0", "example.com/note": "ok"})
+		if resp := updatePod(t, oldPod, newPod, "kubernetes-admin"); !resp.Allowed {
+			t.Fatalf("unrelated update was denied: %v", resp.Result)
+		}
+	})
+
+	t.Run("scheduler writing remote gpu visible devices is allowed", func(t *testing.T) {
+		allowNodeWriters(t, "system:serviceaccount:hami-system:hami-scheduler")
+		visKey := remotegpu.VisibleDevicesAnnoPrefix + "worker"
+		oldPod := scheduledGPUPod("hami-scheduler", nil)
+		newPod := scheduledGPUPod("hami-scheduler", map[string]string{visKey: "0"})
+		if resp := updatePod(t, oldPod, newPod, "system:serviceaccount:hami-system:hami-scheduler"); !resp.Allowed {
+			t.Fatalf("scheduler writing remote-gpu visible devices was denied: %v", resp.Result)
+		}
+	})
+
 	t.Run("drop", func(t *testing.T) {
 		oldPod := scheduledGPUPod("hami-scheduler", map[string]string{key: "GPU-real,NVIDIA,2000,10:;"})
 		newPod := scheduledGPUPod("hami-scheduler", nil)
@@ -1968,6 +2242,199 @@ func TestSchedulerComponentUpdateAllowed(t *testing.T) {
 	resp := updatePod(t, oldPod, newPod, "system:serviceaccount:hami-system:hami-scheduler")
 	if !resp.Allowed {
 		t.Fatalf("the scheduler's own patch was denied: %v", resp.Result)
+	}
+}
+
+var vendorSchedulerAnnotations = []string{
+	enflame.PodHasAssignedGCU,
+	enflame.PodAssignedGCUTime,
+	enflame.PodAssignedGCUIdx,
+	enflame.PodAssignedGCUID,
+	enflame.PodAssignedGCUMin,
+	enflame.PodRequestGCUSize,
+	enflame.AssignedContainers,
+	cambricon.DsmluProfile,
+	cambricon.DsmluResourceAssigned,
+	cambricon.DsmluProfileAndInstance,
+	metax.MetaxAllocatedSDevices,
+	metax.MetaxPredicateTime,
+	mthreads.MthreadsAssignedGPUIndex,
+	mthreads.MthreadsPredicateTime,
+	mthreads.MthreadsAssignedNode,
+	awsneuron.AWSNeuronResourceType,
+	awsneuron.AWSNeuronAssignedIndex,
+	awsneuron.AWSNeuronPredicateTime,
+	awsneuron.AWSNeuronAssignedNode,
+}
+
+// The Enflame and Cambricon device plugins serve the card in these annotations
+// and create the slices they name. On a pod HAMi places, a pod owner who sets
+// or rewrites one before the plugin allocates gets a card or a slice the
+// scheduler never gave them.
+func TestVendorAnnotationsDeniedOnHAMiPods(t *testing.T) {
+	initHAMiScheduler(t)
+	allowNodeWriters(t)
+
+	for _, key := range vendorSchedulerAnnotations {
+		t.Run("create "+key, func(t *testing.T) {
+			resp := admitPod(t, scheduledGPUPod("hami-scheduler", map[string]string{key: "forged"}))
+			if resp.Allowed {
+				t.Fatalf("pod presetting %s was admitted", key)
+			}
+			if !strings.Contains(resp.Result.Message, key) {
+				t.Errorf("denial message %q does not name %s", resp.Result.Message, key)
+			}
+		})
+		t.Run("update "+key, func(t *testing.T) {
+			oldPod := scheduledGPUPod("hami-scheduler", map[string]string{key: "0"})
+			newPod := scheduledGPUPod("hami-scheduler", map[string]string{key: "1"})
+			resp := updatePod(t, oldPod, newPod, "kubernetes-admin")
+			if resp.Allowed {
+				t.Fatalf("rewriting %s was allowed", key)
+			}
+			if !strings.Contains(resp.Result.Message, key) {
+				t.Errorf("denial message %q does not name %s", resp.Result.Message, key)
+			}
+		})
+		// An empty value is still a value the plugin reads.
+		t.Run("add empty "+key, func(t *testing.T) {
+			oldPod := scheduledGPUPod("hami-scheduler", nil)
+			newPod := scheduledGPUPod("hami-scheduler", map[string]string{key: ""})
+			if resp := updatePod(t, oldPod, newPod, "kubernetes-admin"); resp.Allowed {
+				t.Fatalf("adding an empty %s was allowed", key)
+			}
+		})
+		t.Run("remove empty "+key, func(t *testing.T) {
+			oldPod := scheduledGPUPod("hami-scheduler", map[string]string{key: ""})
+			newPod := scheduledGPUPod("hami-scheduler", nil)
+			if resp := updatePod(t, oldPod, newPod, "kubernetes-admin"); resp.Allowed {
+				t.Fatalf("removing an empty %s was allowed", key)
+			}
+		})
+		// The skip label would hide every later update from the webhook.
+		t.Run("skip label "+key, func(t *testing.T) {
+			oldPod := scheduledGPUPod("hami-scheduler", map[string]string{key: "0"})
+			newPod := scheduledGPUPod("hami-scheduler", map[string]string{key: "0"})
+			newPod.Labels = map[string]string{remotegpu.WebhookSkipLabel: remotegpu.WebhookSkipValue}
+			resp := updatePod(t, oldPod, newPod, "kubernetes-admin")
+			if resp.Allowed {
+				t.Fatalf("adding the skip label to a pod carrying %s was allowed", key)
+			}
+			if !strings.Contains(resp.Result.Message, key) {
+				t.Errorf("denial message %q does not name %s", resp.Result.Message, key)
+			}
+		})
+	}
+}
+
+// Enflame's own scheduler, and Koordinator for Cambricon, write the same keys
+// on the pods they place, and the webhook sees those pods too. They are not
+// HAMi's to guard.
+func TestVendorAnnotationsLeftToOtherSchedulers(t *testing.T) {
+	initHAMiScheduler(t)
+	writer := "system:serviceaccount:kube-system:gcushare-scheduler-plugin"
+	allowNodeWriters(t, writer)
+
+	for _, key := range vendorSchedulerAnnotations {
+		t.Run("create "+key, func(t *testing.T) {
+			if resp := admitPod(t, scheduledGPUPod("gcushare-scheduler", map[string]string{key: "0"})); !resp.Allowed {
+				t.Fatalf("pod for another scheduler carrying %s was denied: %v", key, resp.Result)
+			}
+		})
+		t.Run("update "+key, func(t *testing.T) {
+			oldPod := scheduledGPUPod("gcushare-scheduler", nil)
+			newPod := scheduledGPUPod("gcushare-scheduler", map[string]string{key: "0"})
+			if resp := updatePod(t, oldPod, newPod, writer); !resp.Allowed {
+				t.Fatalf("another scheduler writing %s was denied: %v", key, resp.Result)
+			}
+		})
+	}
+}
+
+// A default-scheduler pod goes to HAMi only when it requests a device. One that
+// requests none may carry the same keys for its own use.
+func TestVendorAnnotationsOnDefaultSchedulerPods(t *testing.T) {
+	initHAMiScheduler(t)
+	allowNodeWriters(t)
+	force := config.ForceOverwriteDefaultScheduler
+	config.ForceOverwriteDefaultScheduler = true
+	t.Cleanup(func() { config.ForceOverwriteDefaultScheduler = force })
+	plainPod := func(value string) *corev1.Pod {
+		pod := scheduledGPUPod(corev1.DefaultSchedulerName, map[string]string{enflame.AssignedContainers: value})
+		pod.Spec.Containers[0].Resources = corev1.ResourceRequirements{}
+		return pod
+	}
+
+	if resp := admitPod(t, scheduledGPUPod(corev1.DefaultSchedulerName, map[string]string{enflame.AssignedContainers: "a"})); resp.Allowed {
+		t.Error("a pod requesting a device was admitted with a preset vendor annotation")
+	}
+	if resp := admitPod(t, plainPod("a")); !resp.Allowed {
+		t.Errorf("a pod requesting no device was denied: %v", resp.Result)
+	}
+	if resp := updatePod(t, plainPod("a"), plainPod("b"), "kubernetes-admin"); !resp.Allowed {
+		t.Errorf("an update of a pod requesting no device was denied: %v", resp.Result)
+	}
+}
+
+// Enflame's device plugin marks each container as it allocates it. It holds
+// patch on nodes for the capacity it reports, so it still passes.
+func TestEnflameDevicePluginUpdateAllowed(t *testing.T) {
+	initHAMiScheduler(t)
+	plugin := "system:serviceaccount:kube-system:gcushare-device-plugin"
+	allowNodeWriters(t, plugin)
+
+	oldPod := scheduledGPUPod("hami-scheduler", map[string]string{
+		enflame.PodHasAssignedGCU:  "false",
+		enflame.AssignedContainers: `{"main":{"allocated":false}}`,
+	})
+	newPod := scheduledGPUPod("hami-scheduler", map[string]string{
+		enflame.PodHasAssignedGCU:  "true",
+		enflame.AssignedContainers: `{"main":{"allocated":true}}`,
+	})
+	if resp := updatePod(t, oldPod, newPod, plugin); !resp.Allowed {
+		t.Fatalf("the device plugin's own patch was denied: %v", resp.Result)
+	}
+}
+
+// Cambricon's device plugin marks the pod assigned once it creates the sMLU.
+// Its ClusterRole grants patch on nodes, for the node lock it releases.
+func TestCambriconDevicePluginUpdateAllowed(t *testing.T) {
+	initHAMiScheduler(t)
+	plugin := "system:serviceaccount:kube-system:cambricon-device-plugin"
+	allowNodeWriters(t, plugin)
+
+	oldPod := scheduledGPUPod("hami-scheduler", map[string]string{
+		cambricon.DsmluProfile:          "0_20_8",
+		cambricon.DsmluResourceAssigned: "false",
+	})
+	newPod := scheduledGPUPod("hami-scheduler", map[string]string{
+		cambricon.DsmluProfile:            "0_20_8",
+		cambricon.DsmluResourceAssigned:   "true",
+		cambricon.DsmluProfileAndInstance: "0_256_0_1",
+	})
+	if resp := updatePod(t, oldPod, newPod, plugin); !resp.Allowed {
+		t.Fatalf("the device plugin's own patch was denied: %v", resp.Result)
+	}
+}
+
+// AWS's ClusterRole lets the Neuron device plugin patch pods and nodes/status,
+// but not nodes, so it must not need that to mark the pod allocated.
+func TestNeuronDevicePluginUpdateAllowed(t *testing.T) {
+	initHAMiScheduler(t)
+	allowNodeWriters(t)
+
+	oldPod := scheduledGPUPod("hami-scheduler", map[string]string{awsneuron.AWSNeuronAllocated: "false"})
+	newPod := scheduledGPUPod("hami-scheduler", map[string]string{awsneuron.AWSNeuronAllocated: "true"})
+	resp := updatePod(t, oldPod, newPod, "system:serviceaccount:kube-system:neuron-device-plugin")
+	if !resp.Allowed {
+		t.Fatalf("the device plugin's own patch was denied: %v", resp.Result)
+	}
+	policy, err := os.ReadFile("../../charts/hami/templates/scheduler/annotation-policy.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(policy), awsneuron.AWSNeuronAllocated) {
+		t.Errorf("annotation-policy.yaml guards %s", awsneuron.AWSNeuronAllocated)
 	}
 }
 
@@ -2044,6 +2511,115 @@ func TestUnrelatedUpdateAllowed(t *testing.T) {
 	}
 }
 
+// mpsV3Fits checks new pods against the MPS v3 request of the pods on a GPU,
+// and the device plugin allocates from it, so it cannot change once a pod is placed.
+func TestMPSV3RequestUpdateDenied(t *testing.T) {
+	initHAMiScheduler(t)
+	request := map[string]string{
+		nvidia.MPSV3ComputeModeAnnotation: nvidia.MPSV3NamespaceCap,
+		nvidia.MPSV3SMCountAnnotation:     "16",
+		nvidia.MPSV3SMShareableAnnotation: "true",
+		nvidia.MPSV3SMMaxChunksAnnotation: "4",
+	}
+	placed := func(annotations map[string]string) *corev1.Pod {
+		pod := scheduledGPUPod("hami-scheduler", maps.Clone(annotations))
+		if pod.Annotations == nil {
+			pod.Annotations = map[string]string{}
+		}
+		pod.Annotations[util.AssignedNodeAnnotations] = "node-1"
+		return pod
+	}
+	withoutRequest := func(pod *corev1.Pod) *corev1.Pod {
+		pod = pod.DeepCopy()
+		for _, key := range nvidia.MPSV3RequestAnnotations {
+			delete(pod.Annotations, key)
+		}
+		return pod
+	}
+	for key := range request {
+		changed := maps.Clone(request)
+		changed[key] = "other"
+		removed := maps.Clone(request)
+		delete(removed, key)
+		for name, update := range map[string]struct{ before, after map[string]string }{
+			"added":       {nil, map[string]string{key: request[key]}},
+			"added empty": {nil, map[string]string{key: ""}},
+			"changed":     {request, changed},
+			"removed":     {request, removed},
+		} {
+			t.Run(key+"/"+name, func(t *testing.T) {
+				resp := updatePod(t, placed(update.before), placed(update.after), "kubernetes-admin")
+				if resp.Allowed {
+					t.Fatal("the MPS v3 request changed after the pod was placed")
+				}
+				if !strings.Contains(resp.Result.Message, key) {
+					t.Errorf("denial %q does not name %s", resp.Result.Message, key)
+				}
+			})
+		}
+	}
+
+	t.Run("the SM count of a pending pod may be fixed", func(t *testing.T) {
+		oldPod := scheduledGPUPod("hami-scheduler", map[string]string{nvidia.MPSV3SMCountAnnotation: "abc"})
+		newPod := scheduledGPUPod("hami-scheduler", map[string]string{nvidia.MPSV3SMCountAnnotation: "16"})
+		if resp := updatePod(t, oldPod, newPod, "kubernetes-admin"); !resp.Allowed {
+			t.Fatalf("fixing the SM count of a pending pod denied: %v", resp.Result)
+		}
+	})
+
+	t.Run("other annotations may change", func(t *testing.T) {
+		after := maps.Clone(request)
+		after["team.example.com/owner"] = "team-c"
+		if resp := updatePod(t, placed(request), placed(after), "kubernetes-admin"); !resp.Allowed {
+			t.Fatalf("an unrelated annotation change was denied: %v", resp.Result)
+		}
+	})
+
+	t.Run("a pod without a GPU may change them", func(t *testing.T) {
+		oldPod := placed(request)
+		oldPod.Spec.Containers[0].Resources.Limits = nil
+		if resp := updatePod(t, oldPod, withoutRequest(oldPod), "kubernetes-admin"); !resp.Allowed {
+			t.Fatalf("update of a pod without a GPU denied: %v", resp.Result)
+		}
+	})
+
+	t.Run("a pod of another scheduler may change them", func(t *testing.T) {
+		oldPod := placed(request)
+		oldPod.Spec.SchedulerName = "different-scheduler"
+		if resp := updatePod(t, oldPod, withoutRequest(oldPod), "kubernetes-admin"); !resp.Allowed {
+			t.Fatalf("update of a pod of another scheduler denied: %v", resp.Result)
+		}
+	})
+
+	t.Run("a GPU in an init container", func(t *testing.T) {
+		oldPod := placed(request)
+		oldPod.Spec.InitContainers = []corev1.Container{*oldPod.Spec.Containers[0].DeepCopy()}
+		oldPod.Spec.InitContainers[0].Name = "init"
+		oldPod.Spec.Containers[0].Resources.Limits = nil
+		if resp := updatePod(t, oldPod, withoutRequest(oldPod), "kubernetes-admin"); resp.Allowed {
+			t.Fatal("the MPS v3 request of a pod with a GPU in an init container changed")
+		}
+	})
+
+	t.Run("a pod with a zero GPU count may change them", func(t *testing.T) {
+		oldPod := placed(request)
+		oldPod.Spec.Containers[0].Resources.Limits = corev1.ResourceList{"hami.io/gpu": resource.MustParse("0")}
+		if resp := updatePod(t, oldPod, withoutRequest(oldPod), "kubernetes-admin"); !resp.Allowed {
+			t.Fatalf("update of a pod with a zero GPU count denied: %v", resp.Result)
+		}
+	})
+
+	t.Run("without the NVIDIA backend they may change", func(t *testing.T) {
+		previous := device.DevicesMap
+		device.DevicesMap = map[string]device.Devices{}
+		t.Cleanup(func() { device.DevicesMap = previous })
+		oldPod := placed(request)
+		if resp := updatePod(t, oldPod, withoutRequest(oldPod), "kubernetes-admin"); !resp.Allowed {
+			t.Fatalf("update without the NVIDIA backend denied: %v", resp.Result)
+		}
+	})
+}
+
 func TestRemoteGPUInvalidServerSelectorDeniedAtAdmission(t *testing.T) {
 	resourceName := initRemoteGPUWebhookDevice(t)
 	for _, selector := range []string{"gpu-pool in (inference)", "   "} {
@@ -2061,6 +2637,54 @@ func TestRemoteGPUInvalidServerSelectorDeniedAtAdmission(t *testing.T) {
 			}
 			if !strings.Contains(resp.Result.Message, remotegpu.LupineServerSelectorAnno) {
 				t.Fatalf("denial %q does not identify the invalid selector", resp.Result.Message)
+			}
+		})
+	}
+}
+
+// A device request that a backend rejects is a mistake in the pod spec, so it
+// must be denied with 403 like the webhook's other checks. A 500 tells the
+// client that the API server failed.
+func TestInvalidDeviceRequestDeniedAtAdmission(t *testing.T) {
+	previousDevices := device.DevicesMap
+	t.Cleanup(func() { device.DevicesMap = previousDevices })
+	device.DevicesMap = map[string]device.Devices{
+		nvidia.NvidiaGPUDevice: nvidia.InitNvidiaDevice(nvidia.NvidiaConfig{
+			ResourceCountName:  "hami.io/gpu",
+			ResourceMemoryName: "hami.io/gpumem",
+			ResourceCoreName:   "hami.io/gpucores",
+			DefaultGPUNum:      1,
+		}),
+	}
+
+	invalid := corev1.Container{
+		Name: "invalid",
+		Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+			"hami.io/gpu":      resource.MustParse("1"),
+			"hami.io/gpucores": resource.MustParse("150"),
+		}},
+	}
+	tests := map[string]corev1.PodSpec{
+		"container": {Containers: []corev1.Container{invalid}},
+		"init container": {
+			InitContainers: []corev1.Container{invalid},
+			Containers:     []corev1.Container{{Name: "main"}},
+		},
+	}
+	for name, spec := range tests {
+		t.Run(name, func(t *testing.T) {
+			resp := admitPod(t, &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "invalid-cores", Namespace: "default"},
+				Spec:       spec,
+			})
+			if resp.Allowed {
+				t.Fatal("pod requesting 150 GPU cores was admitted")
+			}
+			if resp.Result.Code != http.StatusForbidden {
+				t.Errorf("invalid device request returned status %d, want %d", resp.Result.Code, http.StatusForbidden)
+			}
+			if !strings.Contains(resp.Result.Message, "hami.io/gpucores") {
+				t.Errorf("denial %q does not name the invalid resource", resp.Result.Message)
 			}
 		})
 	}
@@ -2237,7 +2861,7 @@ func TestPrivilegedContainerName(t *testing.T) {
 // own, must still be admitted.
 func TestUnrelatedAnnotationsStillAdmitted(t *testing.T) {
 	config.SchedulerName = "hami-scheduler"
-	if err := config.InitDevicesWithConfig(&config.Config{
+	if err := initTestDevices(t, &config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
 			ResourceCountName: "hami.io/gpu", ResourceMemoryName: "hami.io/gpumem",
 			ResourceCoreName: "hami.io/gpucores", DefaultGPUNum: 1,
@@ -2252,5 +2876,337 @@ func TestUnrelatedAnnotationsStillAdmitted(t *testing.T) {
 	}))
 	if !resp.Allowed {
 		t.Fatalf("a pod with unrelated annotations was denied: %v", resp.Result)
+	}
+}
+
+func TestMthreadsAdmissionReturnsZeroWholeCardRemoval(t *testing.T) {
+	oldDevices := device.DevicesMap
+	oldCount, oldMemory, oldCores := mthreads.MthreadsResourceCount, mthreads.MthreadsResourceMemory, mthreads.MthreadsResourceCores
+	t.Cleanup(func() {
+		device.DevicesMap = oldDevices
+		mthreads.MthreadsResourceCount, mthreads.MthreadsResourceMemory, mthreads.MthreadsResourceCores = oldCount, oldMemory, oldCores
+	})
+	mthreads.MthreadsResourceCount, mthreads.MthreadsResourceMemory, mthreads.MthreadsResourceCores = "mthreads.com/vgpu", "mthreads.com/sgpu-memory", "mthreads.com/sgpu-core"
+	device.DevicesMap = map[string]device.Devices{mthreads.MthreadsGPUDevice: &mthreads.MthreadsDevices{}}
+	limits := corev1.ResourceList{
+		"mthreads.com/gpu":         resource.MustParse("0"),
+		"mthreads.com/vgpu":        resource.MustParse("1"),
+		"mthreads.com/sgpu-memory": resource.MustParse("32"),
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "mthreads-zero", Namespace: "mthreads-webhook-test"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Resources: corev1.ResourceRequirements{Limits: limits, Requests: limits.DeepCopy()}}}},
+	}
+	resp := admitPod(t, pod)
+	if !resp.Allowed {
+		t.Fatalf("valid slice request was denied: %v", resp.Result)
+	}
+	patched := admitted(t, pod, resp)
+	resources := patched.Spec.Containers[0].Resources
+	if _, ok := resources.Limits["mthreads.com/gpu"]; ok {
+		t.Error("webhook patch retained zero whole-card limit")
+	}
+	if _, ok := resources.Requests["mthreads.com/gpu"]; ok {
+		t.Error("webhook patch retained zero whole-card request")
+	}
+	if q := resources.Limits["mthreads.com/vgpu"]; q.Value() != 1 {
+		t.Errorf("webhook patch changed slice count: %v", q.String())
+	}
+}
+
+func TestMthreadsAdmissionReturnsZeroSliceRemoval(t *testing.T) {
+	oldDevices := device.DevicesMap
+	oldCount, oldMemory, oldCores := mthreads.MthreadsResourceCount, mthreads.MthreadsResourceMemory, mthreads.MthreadsResourceCores
+	t.Cleanup(func() {
+		device.DevicesMap = oldDevices
+		mthreads.MthreadsResourceCount, mthreads.MthreadsResourceMemory, mthreads.MthreadsResourceCores = oldCount, oldMemory, oldCores
+	})
+	mthreads.MthreadsResourceCount, mthreads.MthreadsResourceMemory, mthreads.MthreadsResourceCores = "mthreads.com/vgpu", "mthreads.com/sgpu-memory", "mthreads.com/sgpu-core"
+	device.DevicesMap = map[string]device.Devices{mthreads.MthreadsGPUDevice: &mthreads.MthreadsDevices{}}
+	limits := corev1.ResourceList{
+		"mthreads.com/gpu":         resource.MustParse("1"),
+		"mthreads.com/vgpu":        resource.MustParse("0"),
+		"mthreads.com/sgpu-memory": resource.MustParse("0"),
+		"mthreads.com/sgpu-core":   resource.MustParse("0"),
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "mthreads-whole", Namespace: "mthreads-webhook-test"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Resources: corev1.ResourceRequirements{Limits: limits, Requests: limits.DeepCopy()}}}},
+	}
+	resp := admitPod(t, pod)
+	if !resp.Allowed {
+		t.Fatalf("whole-card request was denied: %v", resp.Result)
+	}
+	resources := admitted(t, pod, resp).Spec.Containers[0].Resources
+	for _, list := range []corev1.ResourceList{resources.Limits, resources.Requests} {
+		for _, name := range []corev1.ResourceName{"mthreads.com/vgpu", "mthreads.com/sgpu-memory", "mthreads.com/sgpu-core"} {
+			if _, ok := list[name]; ok {
+				t.Errorf("webhook patch retained zero slice resource %s", name)
+			}
+		}
+		if q := list["mthreads.com/gpu"]; q.Value() != 1 {
+			t.Errorf("webhook patch changed whole-card count: %v", q.String())
+		}
+	}
+}
+
+// A device resource listed with a zero count allocates nothing, so it must not
+// trip the checks that protect an allocation: a privileged container or a pod
+// already bound to a node is admitted as it would be without the key.
+func TestZeroDeviceCountSkipsAllocationChecks(t *testing.T) {
+	oldName, oldForce := config.SchedulerName, config.ForceOverwriteDefaultScheduler
+	t.Cleanup(func() { config.SchedulerName, config.ForceOverwriteDefaultScheduler = oldName, oldForce })
+	config.SchedulerName = "hami-scheduler"
+	config.ForceOverwriteDefaultScheduler = true
+	if err := initTestDevices(t, &config.Config{
+		NvidiaConfig: nvidia.NvidiaConfig{
+			ResourceCountName: "hami.io/gpu", ResourceMemoryName: "hami.io/gpumem",
+			ResourceCoreName: "hami.io/gpucores", DefaultGPUNum: 1,
+		},
+	}); err != nil {
+		t.Fatalf("failed to initialize devices: %v", err)
+	}
+	privileged := true
+	newPod := func(count string) *corev1.Pod {
+		limits := corev1.ResourceList{"hami.io/gpu": resource.MustParse(count)}
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "zero-gpu", Namespace: "zero-gpu-test"},
+			Spec: corev1.PodSpec{
+				SchedulerName: corev1.DefaultSchedulerName,
+				Containers:    []corev1.Container{{Name: "main", Resources: corev1.ResourceRequirements{Limits: limits}}},
+			},
+		}
+	}
+
+	pod := newPod("0")
+	pod.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{Privileged: &privileged}
+	if resp := admitPod(t, pod); !resp.Allowed {
+		t.Errorf("privileged pod asking for zero GPUs was denied: %v", resp.Result)
+	}
+
+	pod = newPod("0")
+	pod.Spec.NodeName = "node-a"
+	if resp := admitPod(t, pod); !resp.Allowed {
+		t.Errorf("pod with nodeName asking for zero GPUs was denied: %v", resp.Result)
+	}
+
+	pod = newPod("1")
+	pod.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{Privileged: &privileged}
+	if resp := admitPod(t, pod); resp.Allowed {
+		t.Error("privileged pod asking for a GPU was admitted")
+	}
+
+	pod = newPod("1")
+	pod.Spec.NodeName = "node-a"
+	if resp := admitPod(t, pod); resp.Allowed {
+		t.Error("pod with nodeName asking for a GPU was admitted")
+	}
+
+	// A privileged container can reach its neighbour's GPU, so the pod is denied
+	// whether that container is a regular or an init container.
+	zeroPrivileged := corev1.Container{
+		Name:            "sidecar",
+		SecurityContext: &corev1.SecurityContext{Privileged: &privileged},
+		Resources: corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{"hami.io/gpu": resource.MustParse("0")},
+		},
+	}
+	pod = newPod("1")
+	pod.Spec.Containers = append(pod.Spec.Containers, zeroPrivileged)
+	if resp := admitPod(t, pod); resp.Allowed {
+		t.Error("pod with a GPU container and a privileged zero-GPU container was admitted")
+	}
+	pod = newPod("1")
+	pod.Spec.InitContainers = []corev1.Container{zeroPrivileged}
+	if resp := admitPod(t, pod); resp.Allowed {
+		t.Error("pod with a GPU container and a privileged zero-GPU init container was admitted")
+	}
+}
+
+// A zero device count asks for no device, so the webhook must admit the pod
+// for every backend, not only the ones whose admission already allowed it.
+func TestWebhookAdmitsZeroDeviceCounts(t *testing.T) {
+	if err := initTestDevices(t, &config.Config{
+		NvidiaConfig: nvidia.NvidiaConfig{
+			ResourceCountName: "nvidia.com/gpu", ResourceMemoryName: "nvidia.com/gpumem",
+			ResourceCoreName: "nvidia.com/gpucores",
+		},
+		MthreadsConfig: mthreads.MthreadsConfig{
+			ResourceCountName: "mthreads.com/vgpu", ResourceMemoryName: "mthreads.com/sgpu-memory",
+			ResourceCoreName: "mthreads.com/sgpu-core",
+		},
+		AWSNeuronConfig: awsneuron.AWSNeuronConfig{
+			ResourceCountName: "aws.amazon.com/neuron", ResourceCoreName: "aws.amazon.com/neuroncore",
+		},
+		EnflameConfig: enflame.EnflameConfig{
+			ResourceNameDRSGCU: "enflame.com/drs-gcu", ResourceNameMemory: "enflame.com/gcu-memory",
+			ResourceNameCore: "enflame.com/gcu-core",
+		},
+	}); err != nil {
+		t.Fatalf("failed to initialize devices: %v", err)
+	}
+	for _, name := range []string{"nvidia.com/gpu", "mthreads.com/vgpu", "aws.amazon.com/neuron", "enflame.com/drs-gcu"} {
+		t.Run(name, func(t *testing.T) {
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "zero-count", Namespace: "zero-count-test"},
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{
+					Name: "main",
+					Resources: corev1.ResourceRequirements{
+						Limits: corev1.ResourceList{corev1.ResourceName(name): resource.MustParse("0")},
+					},
+				}}},
+			}
+			if resp := admitPod(t, pod); !resp.Allowed {
+				t.Fatalf("pod asking for zero %s was denied: %v", name, resp.Result)
+			}
+		})
+	}
+}
+
+// The hami.io/webhook=ignore label decides whether admission sees a pod. A pod
+// created with it can carry annotations the scheduler never wrote, so the
+// label may not be dropped; a pod given it later can rewrite its allocation in
+// updates admission no longer sees, so it may not be added either.
+func TestChangingWebhookSkipLabelDenied(t *testing.T) {
+	initHAMiScheduler(t)
+	allowNodeWriters(t, "system:serviceaccount:hami-system:hami-scheduler")
+	forged := map[string]string{remotegpu.ServerDevicesAnno: "GPU-1,GPU-2,GPU-3"}
+
+	labeled := func(annotations map[string]string, label, remoteGPU bool) *corev1.Pod {
+		pod := scheduledGPUPod("hami-scheduler", annotations)
+		pod.Labels = map[string]string{}
+		if label {
+			pod.Labels["hami.io/webhook"] = "ignore"
+		}
+		if remoteGPU {
+			pod.Labels["hami.io/remote-gpu"] = "true"
+		}
+		return pod
+	}
+
+	const tenant = "system:serviceaccount:team-b:builder"
+	for _, tc := range []struct {
+		name               string
+		annotations        map[string]string
+		oldLabel, newLabel bool
+		remoteGPU          bool
+		username           string
+		allowed            bool
+	}{
+		{name: "dropped with scheduler-owned annotations", annotations: forged, oldLabel: true, username: tenant},
+		{name: "added with scheduler-owned annotations", annotations: forged, newLabel: true, username: tenant},
+		{name: "dropped by a HAMi component", annotations: forged, oldLabel: true, username: "system:serviceaccount:hami-system:hami-scheduler", allowed: true},
+		{name: "added by a HAMi component", annotations: forged, newLabel: true, username: "system:serviceaccount:hami-system:hami-scheduler", allowed: true},
+		{name: "dropped without scheduler-owned annotations", oldLabel: true, username: tenant, allowed: true},
+		{name: "added without scheduler-owned annotations", newLabel: true, username: tenant, allowed: true},
+		{name: "added to a RemoteGPU pod without annotations", newLabel: true, remoteGPU: true, username: tenant},
+		{name: "dropped from a RemoteGPU pod without annotations", oldLabel: true, remoteGPU: true, username: tenant},
+		{name: "added to a RemoteGPU pod by a HAMi component", newLabel: true, remoteGPU: true, username: "system:serviceaccount:hami-system:hami-scheduler", allowed: true},
+		{name: "kept", annotations: forged, oldLabel: true, newLabel: true, username: tenant, allowed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldPod := labeled(tc.annotations, tc.oldLabel, tc.remoteGPU)
+			newPod := labeled(tc.annotations, tc.newLabel, tc.remoteGPU)
+			if resp := updatePod(t, oldPod, newPod, tc.username); resp.Allowed != tc.allowed {
+				t.Fatalf("allowed = %v, want %v: %s", resp.Allowed, tc.allowed, resp.Result.Message)
+			}
+		})
+	}
+}
+
+// A RemoteGPU pod is known by its request, not only its hami.io/remote-gpu
+// label. Otherwise a tenant drops that label in one update and changes the
+// skip label in the next. Dropping the label is denied on its own too:
+// reconcile finds the pod's Lupine server through it and would delete the
+// server of a running pod.
+func TestRemoteGPULabelsOfARemoteGPUPod(t *testing.T) {
+	initHAMiScheduler(t)
+	resourceName := initRemoteGPUWebhookDevice(t)
+	const hami = "system:serviceaccount:hami-system:hami-scheduler"
+	const tenant = "system:serviceaccount:team-b:builder"
+	allowNodeWriters(t, hami)
+
+	pod := func(requests bool, labels ...string) *corev1.Pod {
+		p := remoteGPUWebhookPod(resourceName, nil)
+		if !requests {
+			p.Spec.Containers[0].Resources = corev1.ResourceRequirements{}
+		}
+		p.Labels = map[string]string{}
+		for _, l := range labels {
+			switch l {
+			case "remote":
+				p.Labels[remotegpu.RemoteGPUPodLabel] = "true"
+			case "skip":
+				p.Labels[remotegpu.WebhookSkipLabel] = remotegpu.WebhookSkipValue
+			}
+		}
+		return p
+	}
+
+	for _, tc := range []struct {
+		name     string
+		old, new *corev1.Pod
+		username string
+		allowed  bool
+	}{
+		{name: "skip label added after the remote-gpu label was dropped", old: pod(true), new: pod(true, "skip"), username: tenant},
+		{name: "skip label dropped after the remote-gpu label was dropped", old: pod(true, "skip"), new: pod(true), username: tenant},
+		{name: "remote-gpu label dropped", old: pod(true, "remote"), new: pod(true), username: tenant},
+		{name: "remote-gpu label set to another value", old: pod(true, "remote"), new: func() *corev1.Pod {
+			p := pod(true)
+			p.Labels[remotegpu.RemoteGPUPodLabel] = "false"
+			return p
+		}(), username: tenant},
+		{name: "remote-gpu label dropped by a HAMi component", old: pod(true, "remote"), new: pod(true), username: hami, allowed: true},
+		{name: "remote-gpu label kept", old: pod(true, "remote"), new: func() *corev1.Pod {
+			p := pod(true, "remote")
+			p.Labels["team"] = "b"
+			return p
+		}(), username: tenant, allowed: true},
+		{name: "remote-gpu label dropped from a pod without a RemoteGPU request", old: pod(false, "remote"), new: pod(false), username: tenant, allowed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if resp := updatePod(t, tc.old, tc.new, tc.username); resp.Allowed != tc.allowed {
+				t.Fatalf("allowed = %v, want %v: %s", resp.Allowed, tc.allowed, resp.Result.Message)
+			}
+		})
+	}
+}
+
+// The chart's ValidatingAdmissionPolicy guards the same annotations on pods that
+// skip the webhook, so a key added here has to be added there, in the list that
+// matches its scope.
+func TestAnnotationPolicyCoversGuardedKeys(t *testing.T) {
+	raw, err := os.ReadFile("../../charts/hami/templates/scheduler/annotation-policy.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	find := func(pattern string) string {
+		match := regexp.MustCompile(pattern).FindSubmatch(raw)
+		if match == nil {
+			t.Fatalf("the policy does not match %s", pattern)
+		}
+		return string(match[1])
+	}
+	perDevice := regexp.MustCompile(find(`k\.matches\('([^']+)'\)`))
+	ownKeys := find(`(?s)name: ownKeys\n.*?\[(.*?)\]`)
+	vendorKeys := find(`(?s)name: vendorKeys\n.*?\? \[\] :\s*\[(.*?)\]`)
+	if err := initTestDevices(t, defaultTestDeviceConfig()); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range schedulerOwnedAnnotationKeys() {
+		if !perDevice.MatchString(key) && !strings.Contains(ownKeys, "'"+key+"'") {
+			t.Errorf("annotation-policy.yaml does not guard %s on every pod", key)
+		}
+	}
+	if !strings.Contains(string(raw), "k.startsWith('"+remotegpu.VisibleDevicesAnnoPrefix+"')") {
+		t.Errorf("annotation-policy.yaml does not guard prefix %s on every pod", remotegpu.VisibleDevicesAnnoPrefix)
+	}
+	for _, key := range vendorSchedulerAnnotationKeys() {
+		// Only the device plugin writes this one, so no scheduler loses it.
+		everyPod := key == cambricon.DsmluProfileAndInstance
+		if strings.Contains(ownKeys, "'"+key+"'") != everyPod || strings.Contains(vendorKeys, "'"+key+"'") == everyPod {
+			t.Errorf("annotation-policy.yaml guards %s in the wrong scope", key)
+		}
 	}
 }

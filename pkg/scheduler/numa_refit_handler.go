@@ -223,7 +223,17 @@ func (s *Scheduler) RefitNumaAllocation(ctx context.Context, req device.NumaRefi
 		}
 	}
 
-	nodeUsageMap, _, failedNodes, err := s.getNodesUsage(&[]string{req.NodeName}, pod)
+	nodeNames := []string{req.NodeName}
+	podsInfo := append(s.podManager.ListPodsInfoForNodes(&nodeNames), s.reservedFrom(pod, nil)...)
+	if req.Strict {
+		// Strict refits fail the pod, so account for devices planned for
+		// nominated pods the same way Filter does. Best-effort refits keep
+		// kubelet's own selection on failure and must not leave accounting
+		// on a different device from the one the container uses.
+		podsInfo = append(podsInfo, s.nominatedReservations(pod)...)
+	}
+
+	nodeUsageMap, _, failedNodes, err := s.nodesUsageFrom(&nodeNames, pod, podsInfo, nil)
 	if err != nil {
 		return refuse(pod, metrics.FailureReasonInternal, "cannot compute node usage: %v", err)
 	}
@@ -240,28 +250,20 @@ func (s *Scheduler) RefitNumaAllocation(ctx context.Context, req device.NumaRefi
 	// each allowed candidate so adding the moved container produces the same
 	// effective usage as normal scheduling (for example max(init, app), not
 	// init+app, for a non-sidecar init container).
-	preparePhaseAwareRefitUsage(nodeUsage, pod, pi.Devices, aligned, req.DeviceType, alignedIndex, current[0].Usedmem, current[0].Usedcores, allowed, pi.InitContainerResourceReleased)
+	preparePhaseAwareRefitUsage(nodeUsage, pod, pi.Devices, aligned, req.DeviceType, alignedIndex, current[0].Usedmem, current[0].Usedcores, allowed)
 
 	weights, err := util.GetDeviceScoringWeightsByPod(pod)
 	if err != nil {
 		return refuse(pod, metrics.FailureReasonInternal, "invalid device scoring weights: %v", err)
 	}
 
-	// Seed the fit with the pod's other container allocations so exclusivity
-	// and custom filter rules see them, and release the pod's quota usage so
-	// the namespace quota check does not count the pod against itself.
-	devinput := device.PodDevices{}
-	for deviceType, single := range aligned {
-		for containerIndex, containerDevices := range single {
-			if deviceType == req.DeviceType && containerIndex == alignedIndex {
-				continue
-			}
-			if len(containerDevices) == 0 {
-				continue
-			}
-			devinput[deviceType] = append(devinput[deviceType], containerDevices)
-		}
-	}
+	// Seed the fit with the pod's aligned container layout (clearing only the
+	// container being refitted) so exclusivity, custom filter rules, and
+	// FitPodQuota all observe the real init/sidecar/app container positions,
+	// and release the pod's quota usage so the namespace quota check does not
+	// count the pod against itself.
+	devinput := aligned.DeepCopy()
+	devinput[req.DeviceType][alignedIndex] = nil
 	seeded := len(devinput[req.DeviceType])
 	s.quotaManager.RmUsage(pod, pi.Devices)
 	failWithQuotaRestore := func(reason metrics.SchedulerFailureReason, format string, args ...any) device.NumaRefitResponse {
@@ -276,7 +278,10 @@ func (s *Scheduler) RefitNumaAllocation(ctx context.Context, req device.NumaRefi
 		Memreq:   current[0].Usedmem,
 		Coresreq: current[0].Usedcores,
 	}}
+	releaseContainerSlot := device.WithQuotaContainerSlot(pod, alignedIndex)
+	defer releaseContainerSlot()
 	fit, reason := fitInRestrictedDevices(nodeUsage, requests, req.DeviceType, req.AllowedDeviceUUIDs, pod, nodeUsage.NodeInfo, &devinput, weights)
+	releaseContainerSlot()
 	if !fit {
 		return failWithQuotaRestore(metrics.FailureReasonNoFit, "no allowed device fits: %s", reason)
 	}
@@ -286,17 +291,16 @@ func (s *Scheduler) RefitNumaAllocation(ctx context.Context, req device.NumaRefi
 	}
 	newDevices := selected[seeded]
 
-	// The restricted fit seeds only non-empty, non-target allocations, so its
-	// quota check cannot preserve the container indexes used to distinguish init
-	// and app usage. Validate the selected devices at the container positions
-	// of the aligned layout before changing annotations or cached accounting.
+	// Defense-in-depth: validate the selected devices at the container
+	// positions of the aligned layout before changing annotations or cached
+	// accounting (covering backends or test schedulers not using FitPodQuota).
 	refitted := append(device.PodSingleDevice{}, aligned[req.DeviceType]...)
 	refitted[alignedIndex] = newDevices
 	hypothetical := make(device.PodDevices, len(aligned))
 	maps.Copy(hypothetical, aligned)
 	hypothetical[req.DeviceType] = refitted
 	var quotaMem, quotaCores int64
-	for _, ctrDevs := range effectivePodDeviceUsage(pod, hypothetical, pi.InitContainerResourceReleased)[req.DeviceType] {
+	for _, ctrDevs := range device.CollapseInitContainerUsage(pod, hypothetical)[req.DeviceType] {
 		for _, d := range ctrDevs {
 			quotaMem += d.Usedmem
 			quotaCores += d.Usedcores
@@ -338,12 +342,8 @@ func (s *Scheduler) RefitNumaAllocation(ctx context.Context, req device.NumaRefi
 	maps.Copy(patchedAnnotations, annotations)
 	if rawDevices, decodeErr := device.DecodePodDevices(device.SupportDevices, patchedAnnotations); decodeErr == nil {
 		device.AlignLegacyInitSlots(pod, rawDevices)
-		// Mirror whichever accounting shape the pod already has: once the
-		// init-container usage has been released, collapsing again would
-		// re-inflate the reservation back to the init peak, the same hazard
-		// PodManager.AddPod guards against on a re-add.
-		effective := effectivePodDeviceUsage(pod, rawDevices, pi.InitContainerResourceReleased)
-		if _, ok := s.podManager.ReplacePodDevices(key, effective); ok {
+		effective := device.CollapseInitContainerUsage(pod, rawDevices)
+		if _, ok := s.podManager.ReplacePodDevices(key, effective, rawDevices); ok {
 			s.quotaManager.AddUsage(pod, effective)
 			s.recordRefitWrite(key.UID, req.DeviceType, req.ContainerIndex, current)
 		} else {
@@ -396,16 +396,6 @@ func (s *Scheduler) recordRefitWrite(uid k8stypes.UID, deviceType string, contai
 	s.refitWrites[uid] = refitWrite{deviceType: deviceType, containerIndex: containerIndex, replaced: containerDeviceIDs(replaced), at: time.Now()}
 }
 
-// effectivePodDeviceUsage mirrors the accounting shape stored by PodManager.
-// Non-sidecar init-container usage is part of the phase peak until the
-// informer records its release, and excluded from steady-state usage after it.
-func effectivePodDeviceUsage(pod *corev1.Pod, raw device.PodDevices, initReleased bool) device.PodDevices {
-	if initReleased {
-		return device.SteadyStateDeviceUsage(pod, raw)
-	}
-	return device.CollapseInitContainerUsage(pod, raw)
-}
-
 // replaceContainerDeviceEntry swaps one container's entry inside an encoded
 // pod-device annotation value, preserving every other byte, so blanked
 // entries and the separator layout survive the round trip unchanged.
@@ -454,7 +444,7 @@ func aggregateDeviceUsage(single device.PodSingleDevice) map[string]device.Conta
 // effectiveUsageOnCandidate evaluates only one physical device. Init/app
 // collapsing is independent per UUID, so filtering the raw rows first avoids
 // copying and collapsing the pod's complete allocation for every candidate.
-func effectiveUsageOnCandidate(pod *corev1.Pod, withoutMoved device.PodSingleDevice, deviceType string, containerIndex int, movedMemory, movedCores int64, candidateID string, initReleased bool) device.ContainerDevice {
+func effectiveUsageOnCandidate(pod *corev1.Pod, withoutMoved device.PodSingleDevice, deviceType string, containerIndex int, movedMemory, movedCores int64, candidateID string) device.ContainerDevice {
 	candidateRows := make(device.PodSingleDevice, len(withoutMoved))
 	for index, containerDevices := range withoutMoved {
 		for _, d := range containerDevices {
@@ -472,7 +462,7 @@ func effectiveUsageOnCandidate(pod *corev1.Pod, withoutMoved device.PodSingleDev
 		Usedmem:   movedMemory,
 		Usedcores: movedCores,
 	})
-	effective := effectivePodDeviceUsage(pod, device.PodDevices{deviceType: candidateRows}, initReleased)
+	effective := device.CollapseInitContainerUsage(pod, device.PodDevices{deviceType: candidateRows})
 	return aggregateDeviceUsage(effective[deviceType])[candidateID]
 }
 
@@ -482,14 +472,14 @@ func effectiveUsageOnCandidate(pod *corev1.Pod, withoutMoved device.PodSingleDev
 // resulting per-device usage equals the pod's effective init/app usage on that
 // candidate. Computing the full hypothetical through the shared collapse
 // helpers also preserves native-sidecar ordering.
-func preparePhaseAwareRefitUsage(node *NodeUsage, pod *corev1.Pod, cached, raw device.PodDevices, deviceType string, containerIndex int, movedMemory, movedCores int64, allowed map[string]struct{}, initReleased bool) {
+func preparePhaseAwareRefitUsage(node *NodeUsage, pod *corev1.Pod, cached, raw device.PodDevices, deviceType string, containerIndex int, movedMemory, movedCores int64, allowed map[string]struct{}) {
 	for _, containerDevices := range cached[deviceType] {
-		releaseContainerUsage(node, containerDevices)
+		releaseContainerUsage(node, deviceType, containerDevices)
 	}
 
 	withoutMoved := raw.DeepCopy()
 	withoutMoved[deviceType][containerIndex] = nil
-	withoutUsage := aggregateDeviceUsage(effectivePodDeviceUsage(pod, withoutMoved, initReleased)[deviceType])
+	withoutUsage := aggregateDeviceUsage(device.CollapseInitContainerUsage(pod, withoutMoved)[deviceType])
 
 	for _, deviceList := range node.Devices.DeviceLists {
 		candidate := deviceList.Device
@@ -499,7 +489,7 @@ func preparePhaseAwareRefitUsage(node *NodeUsage, pod *corev1.Pod, cached, raw d
 		preload, exists := withoutUsage[candidate.ID]
 		_, candidateAllowed := allowed[candidate.ID]
 		if candidateAllowed {
-			withUsage := effectiveUsageOnCandidate(pod, withoutMoved[deviceType], deviceType, containerIndex, movedMemory, movedCores, candidate.ID, initReleased)
+			withUsage := effectiveUsageOnCandidate(pod, withoutMoved[deviceType], deviceType, containerIndex, movedMemory, movedCores, candidate.ID)
 			preload = device.ContainerDevice{
 				UUID:      candidate.ID,
 				Type:      deviceType,
@@ -521,10 +511,10 @@ func preparePhaseAwareRefitUsage(node *NodeUsage, pod *corev1.Pod, cached, raw d
 // releaseContainerUsage subtracts reserved usage from the node usage snapshot
 // in place. Raw entries have Slots=0 and count as one; collapsed entries may
 // represent several concurrent containers.
-func releaseContainerUsage(node *NodeUsage, reserved device.ContainerDevices) {
+func releaseContainerUsage(node *NodeUsage, deviceType string, reserved device.ContainerDevices) {
 	for _, r := range reserved {
 		for _, deviceList := range node.Devices.DeviceLists {
-			if deviceList.Device.ID != r.UUID {
+			if !matchesDevice(deviceList.Device, deviceType, r.UUID) {
 				continue
 			}
 			deviceList.Device.Used = max(deviceList.Device.Used-max(r.Slots, 1), 0)

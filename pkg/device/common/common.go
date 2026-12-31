@@ -26,8 +26,8 @@ import (
 // of device UUIDs that a backend's Fit should treat as unavailable for new
 // pods, without affecting pods already running on those devices. It's a
 // live, per-GPU equivalent of `kubectl cordon`, but it's only enforced by
-// backends that call CordonedDevices (currently nvidia and amd) — other
-// vendor backends don't check it. That's different from NVIDIA's
+// backends implementing device.CordonAware; other vendor backends don't
+// check it. That's different from NVIDIA's
 // FilterDeviceToRegister, which excludes a device from the device plugin's
 // registration entirely at plugin startup; this instead takes effect after
 // the scheduler's node cache observes the update, and needs no
@@ -52,6 +52,7 @@ const (
 	CardComputeUnitsExhausted         = "CardComputeUnitsExhausted"
 	CardInsufficientMemory            = "CardInsufficientMemory"
 	CardInsufficientCore              = "CardInsufficientCore"
+	CardMemoryProfileMismatch         = "CardMemoryProfileMismatch"
 	CardNotHealth                     = "CardNotHealth"
 	CardCordoned                      = "CardCordoned"
 	NumaNotFit                        = "NumaNotFit"
@@ -60,10 +61,14 @@ const (
 	CardNotFoundCustomFilterRule      = "CardNotFoundCustomFilterRule"
 	CardMigTopologyInfeasible         = "CardMigTopologyInfeasible"
 	CardMPSV3Incompatible             = "CardMPSV3Incompatible"
+	CardCgroupMemoryMismatch          = "CardCgroupMemoryMismatch"
 	NodeInsufficientDevice            = "NodeInsufficientDevice"
+	NodeRequiresAllDevices            = "NodeRequiresAllDevices"
 	AllocatedCardsInsufficientRequest = "AllocatedCardsInsufficientRequest"
 	NodeUnfitPod                      = "NodeUnfitPod"
 	NodeFitPod                        = "NodeFitPod"
+	NodeUnregistered                  = "NodeUnregistered"
+	NodeUsageUnavailable              = "NodeUsageUnavailable"
 	ResourceQuotaNotFit               = "ResourceQuotaNotFit"
 	ModeNotFit                        = "ModeNotFit"
 	SuperpodNodeOutside               = "SuperpodNodeOutside"
@@ -71,6 +76,7 @@ const (
 	SuperpodInsufficientCapacity      = "SuperpodInsufficientCapacity"
 	SuperpodNotBestFit                = "SuperpodNotBestFit"
 	HyperNodeTierNotFit               = "HyperNodeTierNotFit"
+	GangTopologyNotFit                = "GangTopologyNotFit"
 )
 
 func GenReason(reasons map[string]int, cards int) string {

@@ -17,7 +17,10 @@ limitations under the License.
 package config
 
 import (
+	"cmp"
+	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -27,6 +30,7 @@ import (
 	"gotest.tools/v3/assert"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
@@ -35,7 +39,9 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/device/awsneuron"
 	"github.com/Project-HAMi/HAMi/pkg/device/biren"
 	"github.com/Project-HAMi/HAMi/pkg/device/cambricon"
+	"github.com/Project-HAMi/HAMi/pkg/device/common"
 	"github.com/Project-HAMi/HAMi/pkg/device/enflame"
+	"github.com/Project-HAMi/HAMi/pkg/device/googletpu"
 	"github.com/Project-HAMi/HAMi/pkg/device/hygon"
 	"github.com/Project-HAMi/HAMi/pkg/device/iluvatar"
 	"github.com/Project-HAMi/HAMi/pkg/device/kunlun"
@@ -45,6 +51,7 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/device/remotegpu"
 	"github.com/Project-HAMi/HAMi/pkg/device/tecorigin"
 	"github.com/Project-HAMi/HAMi/pkg/device/vastai"
+	"github.com/Project-HAMi/HAMi/pkg/util"
 )
 
 func loadTestConfig() string {
@@ -113,6 +120,8 @@ kunlun:
   resourceCountName: "kunlunxin.com/xpu"
 tecorigin:
   resourceCountName: "tecorigin.com/gpucore"
+googletpu:
+  resourceCountName: "google.com/tpu"
 vnpus:
   hamiVnpuCore: false
   configs:
@@ -234,6 +243,7 @@ func Test_LoadConfig(t *testing.T) {
 		{"Enflame Config", createEnflameConfig(), configData.EnflameConfig},
 		{"Kunlun Config", createKunlunConfig(), configData.KunlunConfig},
 		{"Tecorigin Config", createTecoriginConfig(), configData.TecoConfig},
+		{"Google TPU Config", createGoogleTPUConfig(), configData.GoogleTPUConfig},
 	}
 
 	for _, test := range dataDrivenTests {
@@ -261,6 +271,29 @@ func TestLoadConfigRemoteGPUSessionImagePullSecrets(t *testing.T) {
 	})
 }
 
+func TestLoadConfigENPUPolicy(t *testing.T) {
+	for _, test := range []struct {
+		name, yamlValue, wantPolicy string
+	}{
+		{name: "canonical policy", yamlValue: "elastic", wantPolicy: "elastic"},
+		{name: "text alias", yamlValue: "' FIXED_SHARE '", wantPolicy: " FIXED_SHARE "},
+		{name: "numeric alias", yamlValue: "3", wantPolicy: "3"},
+		{name: "empty string", yamlValue: "''", wantPolicy: ""},
+		{name: "whitespace-only string", yamlValue: "' '", wantPolicy: " "},
+		{name: "null", yamlValue: "null", wantPolicy: ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "device-config.yaml")
+			config := "vnpus:\n  enpuPolicy: " + test.yamlValue + "\n"
+			assert.NilError(t, os.WriteFile(path, []byte(config), 0o600))
+
+			configData, err := LoadConfig(path)
+			assert.NilError(t, err)
+			assert.Equal(t, configData.VNPUs.EnpuPolicy, test.wantPolicy)
+		})
+	}
+}
+
 func TestLoadConfigRejectsInvalidFields(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -279,6 +312,11 @@ func TestLoadConfigRejectsInvalidFields(t *testing.T) {
 			name:    "invalid Ascend mode",
 			config:  "vnpus:\n  hamiVnpuMode: enup\n",
 			wantErr: "vnpus.hamiVnpuMode",
+		},
+		{
+			name:    "invalid Ascend ENPU policy",
+			config:  "vnpus:\n  enpuPolicy: elatsic\n",
+			wantErr: `vnpus.enpuPolicy: invalid ENPU scheduling policy "elatsic"`,
 		},
 		{
 			name:    "removed Ascend ENPU flag",
@@ -388,6 +426,12 @@ func createKunlunConfig() kunlun.KunlunConfig {
 func createTecoriginConfig() tecorigin.TecoConfig {
 	return tecorigin.TecoConfig{
 		ResourceCountName: "tecorigin.com/gpucore",
+	}
+}
+
+func createGoogleTPUConfig() googletpu.GoogleTPUConfig {
+	return googletpu.GoogleTPUConfig{
+		ResourceCountName: "google.com/tpu",
 	}
 }
 
@@ -546,6 +590,7 @@ func setupTest(t *testing.T) (map[string]string, map[string]device.Devices) {
 		vastai.VastaiDevice:          vastai.VastaiCommonWord,
 		biren.BirenDevice:            biren.BirenCommonWord,
 		tecorigin.TecoDevice:         tecorigin.TecoCommonWord,
+		googletpu.GoogleTPUDevice:    googletpu.GoogleTPUCommonWord,
 		remotegpu.RemoteGPUDevice:    remotegpu.RemoteGPUCommonWord,
 	}
 
@@ -608,6 +653,27 @@ func Test_GlobalFlagSet(t *testing.T) {
 	assert.Equal(t, configFile, "test-config-file.yaml", "Expected configFile to be test-config-file.yaml")
 }
 
+// The device configuration sets these resource names when the devices are
+// initialized, so the flags that used to set them had no effect.
+func Test_GlobalFlagSetDropsResourceNameFlags(t *testing.T) {
+	fs := GlobalFlagSet()
+	for _, name := range []string{
+		"cambricon-mlu-name", "cambricon-mlu-memory", "cambricon-mlu-cores",
+		"mthreads-name", "mthreads-memory", "mthreads-cores",
+		"kunlun-name", "kunlun-vcount", "kunlun-vmemory",
+		"metax-name", "metax-vcount", "metax-vcore", "metax-vmemory", "sgpu-topology-aware",
+		"enflame-gcu-resource-name", "enflame-drs-gcu-resource-name",
+		"enflame-gcu-memory-resource-name", "enflame-gcu-core-resource-name",
+		"enflame-vgcu-resource-name", "enflame-vgcu-legacy-resource-name",
+		"enflame-vgcu-percentage-resource-name",
+	} {
+		assert.Assert(t, fs.Lookup(name) == nil, "flag --%s is still registered", name)
+	}
+	for _, name := range []string{"enable-ascend", "enable-iluvatar", "hcu-prefix", "debug", "device-config-file"} {
+		assert.Assert(t, fs.Lookup(name) != nil, "flag --%s is missing", name)
+	}
+}
+
 func Test_validateConfig(t *testing.T) {
 	validConfig := &Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
@@ -633,6 +699,9 @@ func Test_validateConfig(t *testing.T) {
 	}
 	tecoriginOnly := &Config{
 		TecoConfig: tecorigin.TecoConfig{ResourceCountName: "tecorigin.com/gpucore"},
+	}
+	googleTPUOnly := &Config{
+		GoogleTPUConfig: googletpu.GoogleTPUConfig{ResourceCountName: "google.com/tpu"},
 	}
 
 	coresTooHigh := &Config{
@@ -660,6 +729,7 @@ func Test_validateConfig(t *testing.T) {
 		{"Vastai only", vastaiOnly, ""},
 		{"Biren only", birenOnly, ""},
 		{"Tecorigin only", tecoriginOnly, ""},
+		{"Google TPU only", googleTPUOnly, ""},
 		{"DefaultCores above 100", coresTooHigh, "defaultCores is a percentage"},
 		{"DefaultCores negative", coresNegative, "defaultCores is a percentage"},
 		{"DefaultMemory negative", memoryNegative, "defaultMemory must not be negative"},
@@ -1112,7 +1182,7 @@ func TestGenerateResourceRequests_CountEdgesAcrossBackends(t *testing.T) {
 			ctr := &corev1.Container{
 				Resources: corev1.ResourceRequirements{
 					Limits: corev1.ResourceList{
-						corev1.ResourceName(countName): resource.MustParse("1Ei"),
+						corev1.ResourceName(countName): resource.MustParse("9223372036854775808"),
 					},
 				},
 			}
@@ -1133,5 +1203,169 @@ func TestGenerateResourceRequests_CountEdgesAcrossBackends(t *testing.T) {
 			assert.NilError(t, err)
 			assert.Equal(t, got.Nums, int64(0), "%s reported devices for a zero count", commonWord)
 		})
+	}
+}
+
+// Every backend has to refuse a card it cannot use and name the right reason,
+// which ends up in the pod's events and traces. Like the count edges above,
+// this is easy to break one backend at a time, so check all of them at once.
+// RemoteGPU is left out because its Fit needs a Lupine server pool.
+func TestFit_RefusalsAcrossBackends(t *testing.T) {
+	oldDevicesMap := device.DevicesMap
+	oldDevicesToHandle := device.DevicesToHandle
+	oldInRequestDevices := maps.Clone(device.InRequestDevices)
+	oldSupportDevices := maps.Clone(device.SupportDevices)
+	oldHandshakeAnnos := maps.Clone(util.HandshakeAnnos)
+	quotas := device.NewQuotaManager()
+	quotas.Reset()
+	t.Cleanup(func() {
+		device.DevicesMap = oldDevicesMap
+		device.DevicesToHandle = oldDevicesToHandle
+		device.InRequestDevices = oldInRequestDevices
+		device.SupportDevices = oldSupportDevices
+		util.HandshakeAnnos = oldHandshakeAnnos
+		quotas.Reset()
+	})
+
+	flags := flag.NewFlagSet("fit-refusals-test", flag.ContinueOnError)
+	ascend.ParseConfig(flags)
+	iluvatar.ParseConfig(flags)
+	assert.NilError(t, flags.Set("enable-ascend", "true"))
+	assert.NilError(t, flags.Set("enable-iluvatar", "true"))
+	t.Cleanup(func() {
+		assert.NilError(t, flags.Set("enable-ascend", "false"))
+		assert.NilError(t, flags.Set("enable-iluvatar", "false"))
+	})
+
+	var cfg Config
+	assert.NilError(t, yaml.Unmarshal([]byte(loadTestConfig()), &cfg))
+	cfg.MetaxConfig.ResourceVCountName = "metax-tech.com/sgpu"
+	cfg.MetaxConfig.ResourceVMemoryName = "metax-tech.com/vmemory"
+	cfg.KunlunConfig.ResourceVCountName = "kunlunxin.com/vxpu"
+	cfg.KunlunConfig.ResourceVMemoryName = "kunlunxin.com/vxpu-memory"
+	cfg.AWSNeuronConfig.ResourceCountName = "aws.amazon.com/neuron"
+	cfg.AMDGPUConfig.ResourceCountName = "amd.com/gpu"
+	cfg.AMDGPUConfig.ResourceMemoryName = "amd.com/gpumem"
+	cfg.VastaiConfig.ResourceCountName = "vastaitech.com/va"
+	cfg.BirenConfig.ResourceCountName = "birentech.com/gpu"
+	assert.NilError(t, InitDevicesWithConfig(&cfg))
+
+	tests := []struct {
+		name  string
+		want  string
+		other map[string]string // backends that give another reason
+		lacks []string          // backends without this rule
+		mutex bool
+		quota bool
+		mark  func(*device.DeviceUsage)
+	}{
+		{
+			name:  "unhealthy card",
+			want:  common.CardNotHealth,
+			other: map[string]string{metax.MetaxSGPUDevice: metax.CardUnhealthy},
+			mark:  func(d *device.DeviceUsage) { d.Health = false },
+		},
+		{
+			name: "full card",
+			want: common.CardTimeSlicingExhausted,
+			other: map[string]string{
+				enflame.EnflameGCUDevice: common.ExclusiveDeviceAllocateConflict,
+				kunlun.XPUDevice:         common.CardInsufficientMemory,
+			},
+			mark: func(d *device.DeviceUsage) { d.Used, d.Usedmem, d.Usedcores = d.Count, d.Totalmem, d.Totalcore },
+		},
+		{
+			name: "card in use under mutex",
+			want: common.ExclusiveDeviceAllocateConflict,
+			// These never share a card, with or without mutex.
+			lacks: []string{enflame.EnflameGCUDevice, googletpu.GoogleTPUDevice, kunlun.KunlunGPUDevice},
+			mutex: true,
+			mark: func(d *device.DeviceUsage) {
+				d.Used, d.Usedmem, d.Usedcores = 1, 1024, 1
+				d.PodInfos = []*device.PodInfo{{Pod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: "default", UID: "other"}}}}
+			},
+		},
+		{
+			name: "whole card over the memory quota",
+			want: common.ResourceQuotaNotFit,
+			// These have no memory resource to set a quota on.
+			lacks: []string{
+				awsneuron.AWSNeuronDevice, biren.BirenDevice, enflame.EnflameGCUDevice, googletpu.GoogleTPUDevice,
+				kunlun.KunlunGPUDevice, metax.MetaxGPUDevice, tecorigin.TecoDevice, vastai.VastaiDevice,
+			},
+			quota: true,
+			mark:  func(*device.DeviceUsage) {},
+		},
+	}
+
+	for commonWord, dev := range device.DevicesMap {
+		if commonWord == remotegpu.RemoteGPUDevice {
+			continue
+		}
+		names := dev.GetResourceNames()
+		assert.Assert(t, names.ResourceCountName != "", "set a count resource for %s in cfg", commonWord)
+		one := corev1.ResourceList{corev1.ResourceName(names.ResourceCountName): resource.MustParse("1")}
+		whole, err := dev.GenerateResourceRequests(&corev1.Container{Resources: corev1.ResourceRequirements{Limits: one, Requests: one}})
+		assert.NilError(t, err)
+		card := func() *device.DeviceUsage {
+			d := &device.DeviceUsage{ID: "card-0", Type: whole.Type, Health: true, Count: 10, Totalmem: 98304, Totalcore: 100}
+			switch commonWord {
+			case awsneuron.AWSNeuronDevice:
+				// NeuronCores are a bitmask, two cores per device.
+				d.Count, d.Totalcore = 2, 0b11
+			case googletpu.GoogleTPUDevice:
+				// A TPU chip is never shared.
+				d.Count = 1
+			case enflame.EnflameVGCUDevice:
+				d.Count = 6
+				d.CustomInfo = map[string]any{"maxSlice": int64(6), "profiles": map[string]string{"1g.6gb": "0"}}
+			}
+			return d
+		}
+		fit := func(d *device.DeviceUsage, req device.ContainerDeviceRequest, policy string) (bool, string) {
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "default", UID: "p"}}
+			if policy != "" {
+				pod.Annotations = map[string]string{util.GPUSchedulerPolicyAnnotationKey: policy}
+			}
+			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node"}}
+			ok, _, reason := dev.Fit([]*device.DeviceUsage{d}, req, pod, &device.NodeInfo{ID: "node", Node: node}, &device.PodDevices{})
+			return ok, reason
+		}
+		if ok, reason := fit(card(), whole, ""); !ok {
+			t.Errorf("%s refused an idle card (%s); give it a card it accepts", commonWord, reason)
+			continue
+		}
+
+		for _, tt := range tests {
+			if slices.Contains(tt.lacks, commonWord) {
+				continue
+			}
+			t.Run(commonWord+"/"+tt.name, func(t *testing.T) {
+				d, req, policy := card(), whole, ""
+				tt.mark(d)
+				if tt.quota {
+					quota := &corev1.ResourceQuota{
+						ObjectMeta: metav1.ObjectMeta{Name: "q", Namespace: "default"},
+						Spec: corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{
+							corev1.ResourceName("limits." + names.ResourceMemoryName): resource.MustParse("1"),
+						}},
+					}
+					quotas.AddQuota(quota)
+					t.Cleanup(func() { quotas.DelQuota(quota) })
+				}
+				if tt.mutex {
+					if commonWord != enflame.EnflameVGCUDevice { // already asks for one slice
+						req.Memreq, req.MemPercentagereq, req.Coresreq = 1024, 0, 1
+					}
+					// The request has to fit beside the other pod, so that only mutex can refuse it.
+					ok, reason := fit(d, req, "")
+					assert.Assert(t, ok, "%s refused to share the card (%s)", commonWord, reason)
+					policy = string(util.GPUSchedulerPolicyMutex)
+				}
+				ok, reason := fit(d, req, policy)
+				assert.Assert(t, !ok, "%s placed the pod", commonWord)
+				assert.Equal(t, reason, "1/1 "+cmp.Or(tt.other[commonWord], tt.want))
+			})
+		}
 	}
 }

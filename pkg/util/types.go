@@ -111,6 +111,10 @@ const (
 	RackIDLabel = "hami.io/rackid"
 	// SuperpodTotalRequestLabel explicitly declares the task's total device request, overriding automatic aggregation.
 	SuperpodTotalRequestLabel = "hami.io/superpod-total-request"
+	// SuperpodAdmittedTotalAnnotation records the pod-count total admitted by the
+	// superpod capacity check. Scheduler-owned; reservations trust this value
+	// instead of the mutable hami.io/superpod-total-request label.
+	SuperpodAdmittedTotalAnnotation = "hami.io/superpod-admitted-total"
 
 	// TopologyModeAnnotationKey opts a Pod into topology-aware scheduling.
 	// See TopologyModeHard and TopologyModeSoft.
@@ -122,6 +126,9 @@ const (
 	// identified; without it the scheduler derives the group from job labels
 	// or the controlling owner.
 	TopologyGroupAnnotationKey = "hami.io/topology-group"
+	// TopologyGangSizeAnnotationKey is the number of Pods that must fit
+	// together in one allowed topology domain before the first Pod binds.
+	TopologyGangSizeAnnotationKey = "hami.io/topology-gang-size"
 )
 
 // Topology modes accepted by TopologyModeAnnotationKey and --topology-mode.

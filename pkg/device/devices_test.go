@@ -666,6 +666,36 @@ func TestUnMarshalNodeDevices(t *testing.T) {
 			},
 			wantErr: false,
 		},
+		{
+			name: "null entries are dropped",
+			args: args{
+				str: "[null,{\"index\":1,\"id\":\"id-1\",\"count\":1,\"devmem\":1024,\"devcore\":10,\"type\":\"type\",\"health\":true},null]",
+			},
+			want: []*DeviceInfo{
+				{
+					Index:   1,
+					ID:      "id-1",
+					Count:   1,
+					Devmem:  1024,
+					Devcore: 10,
+					Type:    "type",
+					Health:  true,
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name:    "only null entries",
+			args:    args{str: "[null]"},
+			want:    []*DeviceInfo{},
+			wantErr: false,
+		},
+		{
+			name:    "invalid json",
+			args:    args{str: "[{"},
+			want:    nil,
+			wantErr: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -691,6 +721,17 @@ func Test_DecodeNodeDevices(t *testing.T) {
 		{
 			name: "args is empty",
 			args: "",
+			want: struct {
+				di  []*DeviceInfo
+				err error
+			}{
+				di:  nil,
+				err: nil,
+			},
+		},
+		{
+			name: "args is whitespace only",
+			args: " \t\n",
 			want: struct {
 				di  []*DeviceInfo
 				err error
@@ -906,9 +947,12 @@ func Test_DecodeNodeDevices(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			got, err := DecodeNodeDevices(test.args)
 			assert.DeepEqual(t, test.want.di, got)
-			if err != nil {
-				assert.DeepEqual(t, test.want.err.Error(), err.Error())
+			if test.want.err == nil {
+				assert.NilError(t, err)
+				return
 			}
+			assert.Assert(t, err != nil, "expected error %v, got nil", test.want.err)
+			assert.DeepEqual(t, test.want.err.Error(), err.Error())
 		})
 	}
 }
@@ -969,6 +1013,13 @@ func Test_CheckHealth(t *testing.T) {
 		resourceName = "huawei.com/Ascend910"
 		registerKey  = "hami.io/node-register-Ascend910"
 	)
+	// CheckHealth remembers each node's register annotation for the whole
+	// process. Forget these nodes before and after the test, or a second run
+	// (go test -count=2) sees them as already registered.
+	for _, name := range []string{"absent", "cached", "flapping", "stale-handshake"} {
+		ForgetRegisteredDevices(devType, name)
+		t.Cleanup(func() { ForgetRegisteredDevices(devType, name) })
+	}
 
 	node := func(name string, allocatable int64, registerAnno string) *corev1.Node {
 		n := &corev1.Node{
@@ -2114,4 +2165,86 @@ func TestPodRequiresDevice(t *testing.T) {
 			assert.Equal(t, got, tt.want)
 		})
 	}
+}
+
+func TestDeviceInfoDeepCopy(t *testing.T) {
+	t.Run("isolates nested slices and maps", func(t *testing.T) {
+		orig := DeviceInfo{
+			ID:      "gpu-0",
+			Index:   0,
+			Count:   10,
+			Devmem:  81920,
+			Devcore: 100,
+			Type:    "NVIDIA-H100",
+			Health:  true,
+			MIGProfiles: []MigProfile{
+				{
+					Name:       "1g.10gb",
+					MemoryMB:   10240,
+					Core:       14,
+					SliceCount: 1,
+					Placements: []MigPlacement{{Start: 0, Size: 1}},
+				},
+			},
+			MIGTemplate: []Geometry{
+				{{Name: "1g.10gb", Core: 14, Memory: 10240, Count: 7}},
+			},
+			CustomInfo: map[string]any{"vendor": "nvidia"},
+			DevicePairScore: DevicePairScore{
+				ID:     "gpu-0",
+				Scores: map[string]int{"gpu-1": 100},
+			},
+		}
+
+		cp := orig.DeepCopy()
+		assert.DeepEqual(t, cp, orig)
+
+		cp.MIGProfiles[0].Name = "2g.20gb"
+		cp.MIGProfiles[0].Placements[0].Start = 4
+		cp.MIGTemplate[0][0].Count = 99
+		cp.CustomInfo["vendor"] = "changed"
+		cp.DevicePairScore.Scores["gpu-1"] = 0
+
+		assert.Equal(t, orig.MIGProfiles[0].Name, "1g.10gb")
+		assert.Equal(t, orig.MIGProfiles[0].Placements[0].Start, uint32(0))
+		assert.Equal(t, orig.MIGTemplate[0][0].Count, int64(7))
+		assert.Equal(t, orig.CustomInfo["vendor"], "nvidia")
+		assert.Equal(t, orig.DevicePairScore.Scores["gpu-1"], 100)
+	})
+
+	t.Run("zero value preserves nil collections", func(t *testing.T) {
+		cp := (DeviceInfo{ID: "gpu-empty"}).DeepCopy()
+		assert.Equal(t, cp.ID, "gpu-empty")
+		assert.Assert(t, cp.MIGProfiles == nil)
+		assert.Assert(t, cp.MIGTemplate == nil)
+		assert.Assert(t, cp.CustomInfo == nil)
+		assert.Assert(t, cp.DevicePairScore.Scores == nil)
+	})
+}
+
+func TestDeepCopyDeviceInfos(t *testing.T) {
+	assert.Assert(t, DeepCopyDeviceInfos(nil) == nil)
+
+	orig := []DeviceInfo{
+		{
+			ID:         "gpu-0",
+			CustomInfo: map[string]any{"k": "v0"},
+		},
+		{
+			ID: "gpu-1",
+			DevicePairScore: DevicePairScore{
+				ID:     "gpu-1",
+				Scores: map[string]int{"gpu-0": 50},
+			},
+		},
+	}
+
+	cp := DeepCopyDeviceInfos(orig)
+	assert.DeepEqual(t, cp, orig)
+
+	cp[0].CustomInfo["k"] = "mutated"
+	cp[1].DevicePairScore.Scores["gpu-0"] = 0
+
+	assert.Equal(t, orig[0].CustomInfo["k"], "v0")
+	assert.Equal(t, orig[1].DevicePairScore.Scores["gpu-0"], 50)
 }

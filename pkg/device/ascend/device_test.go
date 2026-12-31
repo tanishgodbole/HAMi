@@ -17,7 +17,9 @@ limitations under the License.
 package ascend
 
 import (
+	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"maps"
 	"strconv"
@@ -30,11 +32,29 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/klog/v2"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/common"
 	"github.com/Project-HAMi/HAMi/pkg/util"
+	"github.com/Project-HAMi/HAMi/pkg/util/client"
 )
+
+func TestEnabled(t *testing.T) {
+	previous := enableAscend
+	t.Cleanup(func() { enableAscend = previous })
+	fs := flag.NewFlagSet(t.Name(), flag.ContinueOnError)
+	ParseConfig(fs)
+	for _, value := range []string{"true", "false"} {
+		if err := fs.Set("enable-ascend", value); err != nil {
+			t.Fatal(err)
+		}
+		if Enabled() != (value == "true") {
+			t.Fatalf("Enabled() does not match enable-ascend=%s", value)
+		}
+	}
+}
 
 func Test_InitDevices(t *testing.T) {
 	tests := []struct {
@@ -942,6 +962,123 @@ func Test_MutateAdmission_EmptyResourceMemoryName(t *testing.T) {
 	if _, ok := ctr.Resources.Requests[corev1.ResourceName("")]; ok {
 		t.Fatalf("MutateAdmission should not inject empty resource name into Requests")
 	}
+}
+
+func Test_MutateAdmission_RuntimeClassName(t *testing.T) {
+	userClass := "user-runtime"
+	tests := []struct {
+		name      string
+		chip      string
+		superPod  bool
+		count     string
+		userClass *string
+		want      *string
+	}{
+		{name: "set for one NPU", chip: "Ascend910A", count: "1", want: new("ascend")},
+		{name: "set for a 910C request rounded up to a module", chip: Ascend910CType, superPod: true, count: "1", want: new("ascend")},
+		{name: "kept when the user set one", chip: "Ascend910A", count: "1", userClass: &userClass, want: &userClass},
+		{name: "untouched for a zero NPU count", chip: "Ascend910A", count: "0"},
+		{name: "untouched for a zero 910C count", chip: Ascend910CType, superPod: true, count: "0"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resourceName := corev1.ResourceName("huawei.com/" + tt.chip)
+			dev := Devices{
+				config: VNPUConfig{
+					ChipName:           tt.chip,
+					CommonWord:         tt.chip,
+					ResourceName:       string(resourceName),
+					ResourceMemoryName: string(resourceName) + "-memory",
+					MemoryAllocatable:  32768,
+					MemoryCapacity:     32768,
+					SuperPod:           tt.superPod,
+				},
+				runtimeClassName: "ascend",
+			}
+			ctr := corev1.Container{Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{resourceName: resource.MustParse(tt.count)},
+			}}
+			pod := corev1.Pod{Spec: corev1.PodSpec{RuntimeClassName: tt.userClass}}
+			if _, err := dev.MutateAdmission(&ctr, &pod); err != nil {
+				t.Fatalf("MutateAdmission returned unexpected error: %v", err)
+			}
+			got := pod.Spec.RuntimeClassName
+			if (got == nil) != (tt.want == nil) || (got != nil && *got != *tt.want) {
+				t.Fatalf("runtimeClassName = %v, want %v", ptrString(got), ptrString(tt.want))
+			}
+		})
+	}
+}
+
+func Test_MutateAdmission_ZeroCountLeavesPodAlone(t *testing.T) {
+	const (
+		count  = corev1.ResourceName("huawei.com/Ascend910A")
+		memory = corev1.ResourceName("huawei.com/Ascend910A-memory")
+		core   = corev1.ResourceName("huawei.com/Ascend910A-core")
+	)
+	tests := []struct {
+		name        string
+		limits      corev1.ResourceList
+		requests    corev1.ResourceList
+		annotations map[string]string
+	}{
+		{name: "count only", limits: corev1.ResourceList{count: resource.MustParse("0")}},
+		{name: "with core", limits: corev1.ResourceList{count: resource.MustParse("0"), core: resource.MustParse("20")}},
+		{
+			name:        "with template memory",
+			limits:      corev1.ResourceList{count: resource.MustParse("0"), memory: resource.MustParse("99999")},
+			annotations: map[string]string{VNPUModeAnnotation: VNPUModeTemplate},
+		},
+		{
+			name:     "with memory in limits and requests",
+			limits:   corev1.ResourceList{count: resource.MustParse("0"), memory: resource.MustParse("3000")},
+			requests: corev1.ResourceList{count: resource.MustParse("0"), memory: resource.MustParse("3000")},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dev := Devices{
+				config: VNPUConfig{
+					ChipName:           "Ascend910A",
+					CommonWord:         "Ascend910A",
+					ResourceName:       string(count),
+					ResourceMemoryName: string(memory),
+					ResourceCoreName:   string(core),
+					MemoryAllocatable:  32768,
+					MemoryCapacity:     32768,
+					Templates: []Template{
+						{Name: "vir02", Memory: 2184, AICore: 2},
+						{Name: "vir04", Memory: 4369, AICore: 4},
+					},
+				},
+				runtimeClassName: "ascend",
+			}
+			ctr := corev1.Container{Resources: corev1.ResourceRequirements{
+				Limits: tt.limits.DeepCopy(), Requests: tt.requests.DeepCopy(),
+			}}
+			pod := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: maps.Clone(tt.annotations)}}
+			found, err := dev.MutateAdmission(&ctr, &pod)
+			if err != nil {
+				t.Fatalf("MutateAdmission returned unexpected error: %v", err)
+			}
+			if !found {
+				t.Fatal("MutateAdmission = false, want a zero count to route the pod like other backends")
+			}
+			assert.DeepEqual(t, ctr.Resources.Limits, tt.limits)
+			assert.DeepEqual(t, ctr.Resources.Requests, tt.requests)
+			assert.DeepEqual(t, pod.Annotations, tt.annotations)
+			if pod.Spec.RuntimeClassName != nil {
+				t.Fatalf("runtimeClassName = %q, want it left unset", *pod.Spec.RuntimeClassName)
+			}
+		})
+	}
+}
+
+func ptrString(s *string) string {
+	if s == nil {
+		return "<nil>"
+	}
+	return *s
 }
 
 func Test_MutateAdmission_OverwriteEnvDoesNotOverrideAscendContainer(t *testing.T) {
@@ -2108,83 +2245,197 @@ func Test_GenerateResourceRequests_MemoryFactorOverflow(t *testing.T) {
 }
 
 func TestDevices_LockNode(t *testing.T) {
-	tests := []struct {
-		name        string
-		node        *corev1.Node
-		pod         *corev1.Pod
-		expectError bool
-	}{
-		{
-			name:        "Test with no containers",
-			node:        &corev1.Node{},
-			pod:         &corev1.Pod{Spec: corev1.PodSpec{}},
-			expectError: false,
-		},
-		{
-			name:        "Test with non-zero resource requests",
-			node:        &corev1.Node{},
-			pod:         &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{}}}}}},
-			expectError: false,
+	prevClient := client.KubeClient
+	t.Cleanup(func() { client.KubeClient = prevClient })
+
+	dev := &Devices{
+		config: VNPUConfig{
+			CommonWord:         "Ascend310P",
+			ResourceName:       "huawei.com/Ascend310P",
+			ResourceMemoryName: "huawei.com/Ascend310P-memory",
 		},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			dev := &Devices{
-				config: VNPUConfig{
-					CommonWord:         "Ascend310P",
-					ResourceName:       "huawei.com/Ascend310P",
-					ResourceMemoryName: "huawei.com/Ascend310P-memory",
+	podWithDevice := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "ascend-pod", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Resources: corev1.ResourceRequirements{
+						Limits: corev1.ResourceList{
+							"huawei.com/Ascend310P": resource.MustParse("1"),
+						},
+					},
 				},
-			}
-			err := dev.LockNode(tt.node, tt.pod)
-			if tt.expectError {
-				assert.Equal(t, err != nil, true)
-			} else {
-				assert.NilError(t, err)
-			}
-		})
+			},
+		},
 	}
+
+	t.Run("pod without device skips lock", func(t *testing.T) {
+		client.KubeClient = fake.NewClientset()
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "ascend-node-skip", Annotations: map[string]string{}},
+		}
+		_, err := client.KubeClient.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{})
+		assert.NilError(t, err)
+
+		assert.NilError(t, dev.LockNode(node, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "plain-pod", Namespace: "default"}}))
+		got, err := client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		_, locked := got.Annotations[NodeLockAscend]
+		assert.Equal(t, locked, false)
+	})
+
+	t.Run("pod with device acquires lock", func(t *testing.T) {
+		client.KubeClient = fake.NewClientset()
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "ascend-node-lock", Annotations: map[string]string{}},
+		}
+		_, err := client.KubeClient.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{})
+		assert.NilError(t, err)
+
+		assert.NilError(t, dev.LockNode(node, podWithDevice))
+		got, err := client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		_, locked := got.Annotations[NodeLockAscend]
+		assert.Equal(t, locked, true)
+	})
+
+	t.Run("another pod owns the lock", func(t *testing.T) {
+		client.KubeClient = fake.NewClientset()
+		otherLock := time.Now().Format(time.RFC3339) + ",default,other-pod"
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "ascend-node-other-owner",
+				Annotations: map[string]string{NodeLockAscend: otherLock},
+			},
+		}
+		_, err := client.KubeClient.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{})
+		assert.NilError(t, err)
+
+		otherPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "other-pod", Namespace: "default"},
+			Spec:       corev1.PodSpec{NodeName: node.Name},
+			Status:     corev1.PodStatus{Phase: corev1.PodPending},
+		}
+		_, err = client.KubeClient.CoreV1().Pods("default").Create(context.Background(), otherPod, metav1.CreateOptions{})
+		assert.NilError(t, err)
+
+		err = dev.LockNode(node, podWithDevice)
+		assert.Assert(t, err != nil)
+		got, err := client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		assert.Equal(t, got.Annotations[NodeLockAscend], otherLock)
+	})
 }
 
 func TestDevices_ReleaseNodeLock(t *testing.T) {
-	tests := []struct {
-		name        string
-		node        *corev1.Node
-		pod         *corev1.Pod
-		expectError bool
-	}{
-		{
-			name:        "Test with no containers",
-			node:        &corev1.Node{},
-			pod:         &corev1.Pod{Spec: corev1.PodSpec{}},
-			expectError: false,
-		},
-		{
-			name:        "Test with non-zero resource requests",
-			node:        &corev1.Node{},
-			pod:         &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{}}}}}},
-			expectError: false,
+	prevClient := client.KubeClient
+	t.Cleanup(func() { client.KubeClient = prevClient })
+
+	dev := &Devices{
+		config: VNPUConfig{
+			CommonWord:         "Ascend310P",
+			ResourceName:       "huawei.com/Ascend310P",
+			ResourceMemoryName: "huawei.com/Ascend310P-memory",
 		},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			dev := &Devices{
-				config: VNPUConfig{
-					CommonWord:         "Ascend310P",
-					ResourceName:       "huawei.com/Ascend310P",
-					ResourceMemoryName: "huawei.com/Ascend310P-memory",
+	podWithDevice := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "ascend-pod", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Resources: corev1.ResourceRequirements{
+						Limits: corev1.ResourceList{
+							"huawei.com/Ascend310P": resource.MustParse("1"),
+						},
+					},
 				},
-			}
-			err := dev.ReleaseNodeLock(tt.node, tt.pod)
-			if tt.expectError {
-				assert.Equal(t, err != nil, true)
-			} else {
-				assert.NilError(t, err)
-			}
-		})
+			},
+		},
 	}
+
+	t.Run("pod without device skips release", func(t *testing.T) {
+		client.KubeClient = fake.NewClientset()
+		lockVal := "ts,default,plain-pod"
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "ascend-node-skip-release",
+				Annotations: map[string]string{NodeLockAscend: lockVal},
+			},
+		}
+		_, err := client.KubeClient.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{})
+		assert.NilError(t, err)
+
+		assert.NilError(t, dev.ReleaseNodeLock(node, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "plain-pod", Namespace: "default"}}))
+		got, err := client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		assert.Equal(t, got.Annotations[NodeLockAscend], lockVal)
+	})
+
+	t.Run("pod with device releases its own lock", func(t *testing.T) {
+		client.KubeClient = fake.NewClientset()
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "ascend-node-release",
+				Annotations: map[string]string{NodeLockAscend: time.Now().Format(time.RFC3339) + ",default,ascend-pod"},
+			},
+		}
+		_, err := client.KubeClient.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{})
+		assert.NilError(t, err)
+
+		assert.NilError(t, dev.ReleaseNodeLock(node, podWithDevice))
+		got, err := client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		_, locked := got.Annotations[NodeLockAscend]
+		assert.Equal(t, locked, false)
+	})
+
+	t.Run("pod with device does not release another pod's lock", func(t *testing.T) {
+		client.KubeClient = fake.NewClientset()
+		otherLock := time.Now().Format(time.RFC3339) + ",default,other-pod"
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "ascend-node-other-release",
+				Annotations: map[string]string{NodeLockAscend: otherLock},
+			},
+		}
+		_, err := client.KubeClient.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{})
+		assert.NilError(t, err)
+
+		assert.NilError(t, dev.ReleaseNodeLock(node, podWithDevice))
+		got, err := client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		assert.Equal(t, got.Annotations[NodeLockAscend], otherLock)
+	})
+}
+
+func TestDevices_NodeCleanUp(t *testing.T) {
+	prevClient := client.KubeClient
+	t.Cleanup(func() { client.KubeClient = prevClient })
+	client.KubeClient = fake.NewClientset()
+
+	dev := &Devices{handshakeAnno: "hami.io/node-handshake-Ascend310P"}
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "ascend-node-cleanup",
+			Annotations: map[string]string{
+				dev.handshakeAnno: "Requesting_2026-01-01 00:00:00",
+				"keep":            "yes",
+			},
+		},
+	}
+	_, err := client.KubeClient.CoreV1().Nodes().Create(context.Background(), node, metav1.CreateOptions{})
+	assert.NilError(t, err)
+
+	assert.NilError(t, dev.NodeCleanUp(node.Name))
+
+	got, err := client.KubeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	_, hasHandshake := got.Annotations[dev.handshakeAnno]
+	assert.Equal(t, hasHandshake, false)
+	assert.Equal(t, got.Annotations["keep"], "yes")
 }
 
 func TestDevices_Fit(t *testing.T) {
@@ -3172,11 +3423,13 @@ func TestDevices_ModeAgnosticMemoryIsResolvedPerCandidateNode(t *testing.T) {
 	hamiCoreAllocation := allocation
 
 	for _, test := range []struct {
-		name string
-		node *device.NodeInfo
-		want bool
+		name       string
+		node       *device.NodeInfo
+		want       bool
+		wantReason string
 	}{
-		{name: "template node rejects a fractional multi-device request", node: templateNode, want: false},
+		{name: "template node rejects a fractional multi-device request", node: templateNode, want: false,
+			wantReason: common.GenReason(map[string]int{common.ModeNotFit: 2}, 2)},
 		{name: "hami-core node accepts an exact multi-device request", node: hamiCoreNode, want: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -3193,6 +3446,7 @@ func TestDevices_ModeAgnosticMemoryIsResolvedPerCandidateNode(t *testing.T) {
 			})
 			fit, result, reason := dev.Fit(multiDevices, multiRequest, pod, test.node, &device.PodDevices{})
 			assert.Equal(t, fit, test.want, reason)
+			assert.Equal(t, reason, test.wantReason)
 			if test.want {
 				assert.Equal(t, len(result[dev.CommonWord()]), 2)
 				assert.Equal(t, result[dev.CommonWord()][0].Usedmem, int64(8000))
@@ -4502,4 +4756,144 @@ func Test_InitDevices_GlobalOverwriteEnvPropagation(t *testing.T) {
 	assert.Assert(t, len(devs) == 1, "expected one device")
 	assert.Equal(t, devs[0].overwriteEnv, true)
 	assert.Equal(t, devs[0].runtimeClassName, "ascend-rc")
+}
+
+// An empty inventory is a valid answer: the scheduler then drops the node's
+// cached devices instead of keeping them as it does on a decode error.
+func TestGetNodeDevicesEmptyInventory(t *testing.T) {
+	dev := Devices{}
+	for _, encoded := range []string{"[]", "[null]", "null"} {
+		got, err := dev.GetNodeDevices(corev1.Node{ObjectMeta: metav1.ObjectMeta{
+			Name:        "node-empty",
+			Annotations: map[string]string{dev.nodeRegisterAnno: encoded},
+		}})
+		assert.NilError(t, err, "annotation %q", encoded)
+		assert.Equal(t, len(got), 0)
+	}
+	_, err := dev.GetNodeDevices(corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Name:        "node-invalid",
+		Annotations: map[string]string{dev.nodeRegisterAnno: "invalid"},
+	}})
+	assert.Assert(t, err != nil)
+}
+
+func Test_GenerateResourceRequests_NonIntegerMemory(t *testing.T) {
+	dev := Devices{config: VNPUConfig{
+		CommonWord:         "Ascend910B3",
+		ResourceName:       "huawei.com/Ascend910B3",
+		ResourceCoreName:   "huawei.com/Ascend910B3-core",
+		ResourceMemoryName: "huawei.com/Ascend910B3-memory",
+		MemoryAllocatable:  65536,
+		MemoryCapacity:     65536,
+	}}
+	for _, raw := range []string{"100m", "1.5", "1e19"} {
+		t.Run(raw, func(t *testing.T) {
+			ctr := &corev1.Container{
+				Name: "c",
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{
+						"huawei.com/Ascend910B3":        resource.MustParse("1"),
+						"huawei.com/Ascend910B3-memory": resource.MustParse(raw),
+					},
+				},
+			}
+			got, err := dev.GenerateResourceRequests(ctr)
+			assert.ErrorContains(t, err, "is not a plain integer")
+			assert.Equal(t, got, device.ContainerDeviceRequest{})
+		})
+	}
+	for _, tc := range []struct {
+		raw      string
+		wantMem  int64
+		wantMemP int64
+	}{
+		{raw: "0m", wantMem: 0, wantMemP: 100},
+		{raw: "1000m", wantMem: 1, wantMemP: 0},
+		{raw: "1.0", wantMem: 1, wantMemP: 0},
+	} {
+		t.Run("exact-"+tc.raw, func(t *testing.T) {
+			ctr := &corev1.Container{
+				Name: "c",
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{
+						"huawei.com/Ascend910B3":        resource.MustParse("1"),
+						"huawei.com/Ascend910B3-memory": resource.MustParse(tc.raw),
+					},
+				},
+			}
+			got, err := dev.GenerateResourceRequests(ctr)
+			assert.NilError(t, err)
+			assert.Equal(t, got.Memreq, tc.wantMem)
+			assert.Equal(t, got.MemPercentagereq, tc.wantMemP)
+		})
+	}
+}
+
+func Test_MutateAdmission_RejectsFractionalMemory(t *testing.T) {
+	dev := Devices{config: VNPUConfig{
+		CommonWord:         "Ascend910B3",
+		ResourceName:       "huawei.com/Ascend910B3",
+		ResourceCoreName:   "huawei.com/Ascend910B3-core",
+		ResourceMemoryName: "huawei.com/Ascend910B3-memory",
+		MemoryAllocatable:  65536,
+		MemoryCapacity:     65536,
+	}}
+	for _, raw := range []string{"100m", "1.5"} {
+		t.Run(raw, func(t *testing.T) {
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "default"}}
+			ctr := &corev1.Container{
+				Name: "c",
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{
+						"huawei.com/Ascend910B3":        resource.MustParse("1"),
+						"huawei.com/Ascend910B3-memory": resource.MustParse(raw),
+					},
+				},
+			}
+			ok, err := dev.MutateAdmission(ctr, pod)
+			assert.Equal(t, ok, false)
+			assert.ErrorContains(t, err, "is not a plain integer")
+		})
+	}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p-ok", Namespace: "default"}}
+	ctr := &corev1.Container{
+		Name: "c",
+		Resources: corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{
+				"huawei.com/Ascend910B3":        resource.MustParse("1"),
+				"huawei.com/Ascend910B3-memory": resource.MustParse("1024"),
+			},
+		},
+	}
+	ok, err := dev.MutateAdmission(ctr, pod)
+	assert.NilError(t, err)
+	assert.Equal(t, ok, true)
+}
+
+// Kubernetes sets no limit from a request, so memory given only in requests has
+// to be read there. It used to be replaced with the whole card.
+func Test_MutateAdmission_MemoryOnlyInRequests(t *testing.T) {
+	const memory = corev1.ResourceName("huawei.com/Ascend910B3-memory")
+	dev := Devices{config: VNPUConfig{
+		CommonWord:         "Ascend910B3",
+		ResourceName:       "huawei.com/Ascend910B3",
+		ResourceMemoryName: string(memory),
+		MemoryAllocatable:  65536,
+		MemoryCapacity:     65536,
+	}}
+	container := func(raw string) *corev1.Container {
+		return &corev1.Container{Name: "c", Resources: corev1.ResourceRequirements{
+			Limits:   corev1.ResourceList{"huawei.com/Ascend910B3": resource.MustParse("1")},
+			Requests: corev1.ResourceList{memory: resource.MustParse(raw)},
+		}}
+	}
+
+	_, err := dev.MutateAdmission(container("100m"), &corev1.Pod{})
+	assert.ErrorContains(t, err, "is not a plain integer")
+
+	ctr := container("1024")
+	_, err = dev.MutateAdmission(ctr, &corev1.Pod{})
+	assert.NilError(t, err)
+	assert.Equal(t, ctr.Resources.Limits.Name(memory, resource.DecimalSI).Value(), int64(1024))
+	assert.Equal(t, ctr.Resources.Requests.Name(memory, resource.DecimalSI).Value(), int64(1024))
 }

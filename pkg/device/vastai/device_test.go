@@ -321,6 +321,8 @@ func Test_PatchAnnotations(t *testing.T) {
 }
 
 func Test_GenerateResourceRequests(t *testing.T) {
+	// Set the resource name here too, so the test passes when run alone.
+	InitVastaiDevice(VastaiConfig{ResourceCountName: "vastaitech.com/va"})
 	tests := []struct {
 		name string
 		args *corev1.Container
@@ -1226,4 +1228,23 @@ func TestDevices_ScoreNode(t *testing.T) {
 			assert.Equal(t, got, tt.want)
 		})
 	}
+}
+
+// An empty inventory is a valid answer: the scheduler then drops the node's
+// cached devices instead of keeping them as it does on a decode error.
+func TestGetNodeDevicesEmptyInventory(t *testing.T) {
+	dev := VastaiDevices{}
+	for _, encoded := range []string{"[]", "[null]", "null"} {
+		got, err := dev.GetNodeDevices(corev1.Node{ObjectMeta: metav1.ObjectMeta{
+			Name:        "node-empty",
+			Annotations: map[string]string{RegisterAnnos: encoded},
+		}})
+		assert.NilError(t, err, "annotation %q", encoded)
+		assert.Equal(t, len(got), 0)
+	}
+	_, err := dev.GetNodeDevices(corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Name:        "node-invalid",
+		Annotations: map[string]string{RegisterAnnos: "invalid"},
+	}})
+	assert.Assert(t, err != nil)
 }

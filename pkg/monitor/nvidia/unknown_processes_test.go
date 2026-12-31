@@ -17,6 +17,7 @@ limitations under the License.
 package nvidia
 
 import (
+	"encoding/json"
 	"errors"
 	"maps"
 	"net/http"
@@ -323,10 +324,21 @@ func TestUnknownProcessCountsWithoutSupportedDevices(t *testing.T) {
 		{name: "MIG instance", devices: []*device.DeviceInfo{{ID: "MIG-instance"}}},
 		{name: "MPS", devices: []*device.DeviceInfo{{ID: "GPU-mps", Mode: nv.MpsMode}}},
 		{name: "remote", devices: []*device.DeviceInfo{{ID: "GPU-remote", Mode: nv.RemoteMode}}},
+		{name: "cgroup mps-v3", devices: []*device.DeviceInfo{{ID: "GPU-cgroup-mps", Mode: nv.CgroupMode,
+			CustomInfo: map[string]any{nv.CgroupComputeModeKey: nv.CgroupComputeMPSV3}}}},
 		{name: "unrecognized mode", devices: []*device.DeviceInfo{{ID: "GPU-typo", Mode: "hami-cor"}}, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			l := serveNodeForTest(t, http.StatusOK, map[string]string{nv.RegisterAnnos: device.MarshalNodeDevices(tc.devices)})
+			// cgroup registrations keep CustomInfo, so encode them as the plugin does.
+			anno := device.MarshalNodeDevices(tc.devices)
+			if len(tc.devices) > 0 && tc.devices[0].Mode == nv.CgroupMode {
+				data, err := json.Marshal(tc.devices)
+				if err != nil {
+					t.Fatal(err)
+				}
+				anno = string(data)
+			}
+			l := serveNodeForTest(t, http.StatusOK, map[string]string{nv.RegisterAnnos: anno})
 			l.podListerSynced = func() bool {
 				t.Fatal("no supported devices should not require a Pod inventory")
 				return false
@@ -336,5 +348,100 @@ func TestUnknownProcessCountsWithoutSupportedDevices(t *testing.T) {
 				t.Fatalf("counts=%v err=%v", counts, err)
 			}
 		})
+	}
+}
+
+// TestUnknownProcessDevicesCgroupMode counts cgroup time-slicing GPUs like
+// hami-core, skips cgroup mps-v3 like MPS, and reports an unknown compute mode.
+func TestUnknownProcessDevicesCgroupMode(t *testing.T) {
+	cgroup := func(compute string) *device.DeviceInfo {
+		info := &device.DeviceInfo{Mode: nv.CgroupMode}
+		if compute != "" {
+			info.CustomInfo = map[string]any{nv.CgroupComputeModeKey: compute}
+		}
+		return info
+	}
+	for _, tc := range []struct {
+		name      string
+		dev       *device.DeviceInfo
+		supported bool
+		wantErr   string
+	}{
+		{name: "time-slicing", dev: cgroup(nv.CgroupComputeTimeSlicing), supported: true},
+		{name: "compute mode not recorded", dev: cgroup(""), supported: true},
+		{name: "mps-v3", dev: cgroup(nv.CgroupComputeMPSV3)},
+		{name: "unknown compute mode", dev: cgroup("mps-v4"), wantErr: "unrecognized cgroup compute mode"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			devices, err := unknownProcessDevices(map[string]*device.DeviceInfo{"GPU-cgroup": tc.dev})
+			if (err != nil) != (tc.wantErr != "") || (err != nil && !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("err=%v, want %q", err, tc.wantErr)
+			}
+			if _, ok := devices["GPU-cgroup"]; ok != tc.supported {
+				t.Fatalf("supported=%v, want %v", ok, tc.supported)
+			}
+		})
+	}
+}
+
+func TestUnknownProcessOwnersWithLegacyInitContainers(t *testing.T) {
+	uid := "12345678-1234-1234-1234-123456789abc"
+	appID, initID := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	restartAlways := corev1.ContainerRestartPolicyAlways
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: types.UID(uid), Annotations: wholeGPUAnnotation(device.ContainerDevices{{UUID: "GPU-a", Type: "NVIDIA"}})},
+		Spec:       corev1.PodSpec{InitContainers: []corev1.Container{{Name: "init", RestartPolicy: &restartAlways}}, Containers: []corev1.Container{{Name: "app"}}},
+		Status: corev1.PodStatus{
+			InitContainerStatuses: []corev1.ContainerStatus{{Name: "init", ContainerID: "containerd://" + initID, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}},
+			ContainerStatuses:     []corev1.ContainerStatus{{Name: "app", ContainerID: "containerd://" + appID, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}},
+		},
+	}
+	owners, err := allocatedProcessOwners([]*corev1.Pod{pod})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, id string
+		want     int
+	}{
+		{"allocated app", appID, 0},
+		{"unallocated init", initID, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dev := &mock.Device{
+				GetComputeRunningProcessesFunc:  func() ([]nvml.ProcessInfo, nvml.Return) { return []nvml.ProcessInfo{{Pid: 1}}, nvml.SUCCESS },
+				GetGraphicsRunningProcessesFunc: func() ([]nvml.ProcessInfo, nvml.Return) { return nil, nvml.SUCCESS },
+			}
+			count, err := countUnknownProcesses(dev, owners["GPU-a"], func(uint32) (processIdentity, error) {
+				return processIdentity{cgroup: "0::/kubepods/pod" + uid + "/" + tc.id, start: "1"}, nil
+			})
+			if err != nil || count != tc.want {
+				t.Fatalf("unknown process count = %d, error = %v; want %d", count, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestUnknownProcessOwnersWithCurrentInitContainers(t *testing.T) {
+	uid := "12345678-1234-1234-1234-123456789abc"
+	initID, appID := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	restartAlways := corev1.ContainerRestartPolicyAlways
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: types.UID(uid), Annotations: wholeGPUAnnotation(
+			device.ContainerDevices{{UUID: "GPU-init", Type: "NVIDIA"}},
+			device.ContainerDevices{{UUID: "GPU-app", Type: "NVIDIA"}},
+		)},
+		Spec: corev1.PodSpec{InitContainers: []corev1.Container{{Name: "init", RestartPolicy: &restartAlways}}, Containers: []corev1.Container{{Name: "app"}}},
+		Status: corev1.PodStatus{
+			InitContainerStatuses: []corev1.ContainerStatus{{Name: "init", ContainerID: "containerd://" + initID, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}},
+			ContainerStatuses:     []corev1.ContainerStatus{{Name: "app", ContainerID: "containerd://" + appID, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}},
+		},
+	}
+	owners, err := allocatedProcessOwners([]*corev1.Pod{pod})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if owners["GPU-init"][initID] != uid || owners["GPU-app"][appID] != uid || len(owners["GPU-init"]) != 1 || len(owners["GPU-app"]) != 1 {
+		t.Fatalf("current-format allocations assigned to wrong containers: %v", owners)
 	}
 }

@@ -30,6 +30,8 @@ import (
 	klog "k8s.io/klog/v2"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/common"
+	"github.com/Project-HAMi/HAMi/pkg/device/googletpu"
 	"github.com/Project-HAMi/HAMi/pkg/device/remotegpu"
 	versionmetrics "github.com/Project-HAMi/HAMi/pkg/metrics"
 	schedulerpkg "github.com/Project-HAMi/HAMi/pkg/scheduler"
@@ -43,6 +45,7 @@ type ClusterManager struct {
 
 type schedulerMetricsProvider interface {
 	InspectAllNodesUsage() *map[string]*schedulerpkg.NodeUsage
+	InspectReservedMemory() map[string]map[string]int64
 	GetQuotaManager() *device.QuotaManager
 	GetPodManager() *device.PodManager
 	// GetLeaderManager returns the leader election manager so the collector
@@ -66,11 +69,17 @@ type ClusterManagerCollector struct {
 
 const normalizedCoreLimit = 100
 
-// normalizeAMDCoreMetrics converts AMD physical CU counts to the percentage
-// unit used by HAMi's core ratio metrics. Other devices keep their existing
-// metric values.
-func normalizeAMDCoreMetrics(deviceType string, total, allocated int64) (float64, float64) {
-	if !strings.HasPrefix(strings.ToUpper(deviceType), "AMD") || total <= 0 {
+// normalizeCoreMetrics converts AMD physical CU counts, and the core bit masks
+// of backends that implement device.CoreMaskAccounting, to the percentage unit
+// used by HAMi's core ratio metrics. Other devices keep their existing metric
+// values.
+func normalizeCoreMetrics(deviceType string, total, allocated int64) (float64, float64) {
+	if accounting, ok := device.GetDevices()[deviceType].(device.CoreMaskAccounting); ok {
+		total, allocated = accounting.CountAllocatedCores(total), accounting.CountAllocatedCores(allocated)
+	} else if !strings.HasPrefix(strings.ToUpper(deviceType), "AMD") {
+		return float64(total), float64(allocated)
+	}
+	if total <= 0 {
 		return float64(total), float64(allocated)
 	}
 	return normalizedCoreLimit, math.Ceil(float64(allocated) / float64(total) * normalizedCoreLimit)
@@ -146,10 +155,55 @@ func (cc ClusterManagerCollector) Collect(ch chan<- prometheus.Metric) {
 	// allocated device by UUID in constant time instead of rescanning the
 	// cluster per device.
 	deviceMetaByUUID := newDeviceMetaIndex(nu)
-	cc.collectNodeMetrics(ch, nu, legacy)
+	reservedMem := cc.metricsProvider.InspectReservedMemory()
+	cc.collectNodeMetrics(ch, nu, reservedMem, legacy)
+	collectTPUChipMetrics(ch, nu)
 	cc.collectQuotaMetrics(ch, legacy)
 	cc.collectContainerMetrics(ch, deviceMetaByUUID, legacy)
 	cc.collectRemoteGPUMetrics(ch)
+}
+
+var tpuChipsDesc = prometheus.NewDesc(
+	"hami_node_tpu_chips",
+	"TPU chip counts in HAMi's node inventory; eligible chips are healthy and not cordoned, reserved chips have HAMi reservations",
+	[]string{"node", "accelerator", "topology", "state"}, nil,
+)
+
+func collectTPUChipMetrics(ch chan<- prometheus.Metric, nodes *map[string]*schedulerpkg.NodeUsage) {
+	for nodeName, usage := range *nodes {
+		var discovered, eligible, reserved int
+		var accelerator, topology string
+		var cordoned map[string]struct{}
+		if usage.Node != nil {
+			accelerator = usage.Node.Labels[googletpu.AcceleratorLabel]
+			topology = usage.Node.Labels[googletpu.TopologyLabel]
+			cordoned = common.CordonedDevices(usage.Node.Annotations)
+		}
+		for _, entry := range usage.Devices.DeviceLists {
+			chip := entry.Device
+			if chip == nil || chip.DeviceVendor != googletpu.GoogleTPUDevice {
+				continue
+			}
+			discovered++
+			if _, blocked := cordoned[chip.ID]; chip.Health && !blocked {
+				eligible++
+			}
+			if chip.Used > 0 {
+				reserved++
+			}
+		}
+		if discovered == 0 {
+			continue
+		}
+		for _, state := range []struct {
+			name  string
+			count int
+		}{{"discovered", discovered}, {"eligible", eligible}, {"reserved", reserved}} {
+			if err := sendMetric(ch, tpuChipsDesc, prometheus.GaugeValue, float64(state.count), nodeName, accelerator, topology, state.name); err != nil {
+				klog.V(4).InfoS("Failed to send TPU chip metric", "err", err)
+			}
+		}
+	}
 }
 
 // remoteGPUPool reads the lupine fleet when the remote-gpu backend is
@@ -171,10 +225,16 @@ var remoteGPUServers = func() []remotegpu.PoolServer {
 	return dev.InspectServers()
 }
 
+var nodeGPUMemoryReservedDesc = prometheus.NewDesc(
+	"hami_gpu_memory_reserved_bytes",
+	"Device memory held by active Held GPUReservations for a certain GPU",
+	[]string{"node", "device_uuid", "device_index", "device_type"}, nil,
+)
+
 // collectNodeMetrics emits node-level GPU metrics (memory/core limits and
 // allocations, sharing counts, MIG instances and overview) for every device on
-// every node. AMD core values are normalized to a percentage.
-func (cc ClusterManagerCollector) collectNodeMetrics(ch chan<- prometheus.Metric, nu *map[string]*schedulerpkg.NodeUsage, legacy bool) {
+// every node. AMD and core-mask core values are normalized to a percentage.
+func (cc ClusterManagerCollector) collectNodeMetrics(ch chan<- prometheus.Metric, nu *map[string]*schedulerpkg.NodeUsage, reservedMem map[string]map[string]int64, legacy bool) {
 	nodevGPUMemoryLimitDesc := prometheus.NewDesc(
 		"hami_gpu_memory_limit_bytes",
 		"Device memory limit for a certain GPU",
@@ -279,7 +339,7 @@ func (cc ClusterManagerCollector) collectNodeMetrics(ch chan<- prometheus.Metric
 				// pool once, by server.
 				continue
 			}
-			coreLimit, coreAllocated := normalizeAMDCoreMetrics(devs.Device.Type, devs.Device.Totalcore, devs.Device.Usedcores)
+			coreLimit, coreAllocated := normalizeCoreMetrics(devs.Device.Type, devs.Device.Totalcore, devs.Device.Usedcores)
 			if devs.Device.Mode == "mig" {
 				for _, allocation := range devs.Device.MigAllocationsInUse {
 					if !allocation.RuntimeReady {
@@ -327,6 +387,11 @@ func (cc ClusterManagerCollector) collectNodeMetrics(ch chan<- prometheus.Metric
 			}
 			if err := sendMetric(ch, nodevGPUMemoryAllocatedDesc, prometheus.GaugeValue, mibToBytes(devs.Device.Usedmem), nodeID, devs.Device.ID, fmt.Sprint(devs.Device.Index), fmt.Sprint(devs.Device.Totalcore), devs.Device.Type); err != nil {
 				klog.V(4).Infof("Failed to send nodevGPUMemoryAllocatedDesc metric: %v", err)
+			}
+			if reservedMiB := reservedMem[nodeID][devs.Device.ID]; reservedMiB > 0 {
+				if err := sendMetric(ch, nodeGPUMemoryReservedDesc, prometheus.GaugeValue, mibToBytes(reservedMiB), nodeID, devs.Device.ID, fmt.Sprint(devs.Device.Index), devs.Device.Type); err != nil {
+					klog.V(4).Infof("Failed to send nodeGPUMemoryReservedDesc metric: %v", err)
+				}
 			}
 			if err := sendMetric(ch, nodevGPUSharedNumDesc, prometheus.GaugeValue, float64(devs.Device.Used), nodeID, devs.Device.ID, fmt.Sprint(devs.Device.Index), devs.Device.Type); err != nil {
 				klog.V(4).Infof("Failed to send nodevGPUSharedNumDesc metric: %v", err)
@@ -397,12 +462,12 @@ func (cc ClusterManagerCollector) collectQuotaMetrics(ch chan<- prometheus.Metri
 }
 
 // collectContainerMetrics emits per-container vGPU metrics for all scheduled
-// pods. AMD core allocations are normalized to a percentage via
-// normalizeAMDCoreMetrics (issue #2518); legacy metrics keep raw values.
+// pods. AMD and core-mask allocations are normalized to a percentage via
+// normalizeCoreMetrics (issue #2518); legacy metrics keep raw values.
 func (cc ClusterManagerCollector) collectContainerMetrics(ch chan<- prometheus.Metric, deviceMetaByUUID map[string]deviceMeta, legacy bool) {
 	// PodManager only ever stores the pod's collapsed device usage, a single
 	// entry per device type, so there is no per-container breakdown to label
-	// with. See device.CollapseInitContainerUsage and SteadyStateDeviceUsage.
+	// with. See device.CollapseInitContainerUsage.
 	ctrvGPUdeviceAllocatedMemoryDesc := prometheus.NewDesc(
 		"hami_vgpu_memory_allocated_bytes",
 		"vGPU memory allocated from a pod",
@@ -466,9 +531,16 @@ func (cc ClusterManagerCollector) collectContainerMetrics(ch chan<- prometheus.M
 					if err := sendMetric(ch, ctrvGPUdeviceAllocatedMemoryDesc, prometheus.GaugeValue, usedMemBytes, containerLabels...); err != nil {
 						klog.V(4).Infof("Failed to send ctrvGPUdeviceAllocatedMemoryDesc metric: %v", err)
 					}
-					_, ctrCoreAllocated := normalizeAMDCoreMetrics(meta.deviceType, meta.totalcore, ctrdevval.Usedcores)
-					if err := sendMetric(ch, ctrvGPUdeviceAllocatedCoreDesc, prometheus.GaugeValue, ctrCoreAllocated, containerLabels...); err != nil {
-						klog.V(4).Infof("Failed to send ctrvGPUdeviceAllocatedCoreDesc metric: %v", err)
+					// A core-mask backend's Usedcores can only be turned into a percentage
+					// with the device's capacity. When the device is no longer in the
+					// snapshot (its node was removed before its pods), skip the sample
+					// rather than report a raw mask in a percentage metric.
+					_, coreMask := device.GetDevices()[ctrdevval.Type].(device.CoreMaskAccounting)
+					if found || !coreMask {
+						_, ctrCoreAllocated := normalizeCoreMetrics(meta.deviceType, meta.totalcore, ctrdevval.Usedcores)
+						if err := sendMetric(ch, ctrvGPUdeviceAllocatedCoreDesc, prometheus.GaugeValue, ctrCoreAllocated, containerLabels...); err != nil {
+							klog.V(4).Infof("Failed to send ctrvGPUdeviceAllocatedCoreDesc metric: %v", err)
+						}
 					}
 					if legacy {
 						legacyLabels := []string{val.Namespace, val.NodeID, val.Name, fmt.Sprint(ctridx), ctrdevval.UUID}

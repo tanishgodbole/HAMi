@@ -20,7 +20,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
+	"strings"
 	"time"
 
 	"go.opentelemetry.io/otel/trace"
@@ -36,6 +39,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
+	"github.com/Project-HAMi/HAMi/pkg/device/amd"
+	"github.com/Project-HAMi/HAMi/pkg/device/awsneuron"
+	"github.com/Project-HAMi/HAMi/pkg/device/cambricon"
+	"github.com/Project-HAMi/HAMi/pkg/device/enflame"
+	"github.com/Project-HAMi/HAMi/pkg/device/googletpu"
+	"github.com/Project-HAMi/HAMi/pkg/device/metax"
+	"github.com/Project-HAMi/HAMi/pkg/device/mthreads"
+	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/device/remotegpu"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
 	"github.com/Project-HAMi/HAMi/pkg/tracing"
@@ -85,9 +96,7 @@ func (h *webhook) Handle(ctx context.Context, req admission.Request) admission.R
 		klog.Warningf(template+" - Denying admission as pod presets %s", pod.Namespace, pod.Name, pod.UID, annotation)
 		return admission.Denied(fmt.Sprintf("annotation %s is written by the scheduler and cannot be set when creating a pod", annotation))
 	}
-	if pod.Spec.SchedulerName != "" &&
-		(pod.Spec.SchedulerName != corev1.DefaultSchedulerName || !config.ForceOverwriteDefaultScheduler) &&
-		(len(config.SchedulerName) == 0 || pod.Spec.SchedulerName != config.SchedulerName) {
+	if usesOtherScheduler(pod) {
 		klog.V(3).Infof(template+" - Pod already has different scheduler assigned", req.Namespace, req.Name, req.UID)
 		return admission.Allowed("pod already has different scheduler assigned")
 	}
@@ -106,6 +115,15 @@ func (h *webhook) Handle(ctx context.Context, req admission.Request) admission.R
 	klog.V(5).Infof(template, pod.Namespace, pod.Name, pod.UID)
 	privilegedName, hasPrivileged := privilegedContainerName(pod)
 	hasResource := false
+	// isolated is set when the pod asks for a device whose limits HAMi or its
+	// vendor enforces inside the container. Only those pods may not be
+	// privileged. GKE needs privileged TPU pods before 1.28.
+	isolated := false
+	// usesDevice is set when a container asks a backend for at least one device.
+	// A resource listed with a zero count still routes the pod here, but it
+	// allocates nothing, so it must not trigger the checks below that protect
+	// an allocation.
+	usesDevice := false
 
 	// 1. Process InitContainers
 	for idx := range pod.Spec.InitContainers {
@@ -114,9 +132,12 @@ func (h *webhook) Handle(ctx context.Context, req admission.Request) admission.R
 			found, err := val.MutateAdmission(c, pod)
 			if err != nil {
 				klog.Errorf("validating pod failed:%s", err.Error())
-				return admission.Errored(http.StatusInternalServerError, err)
+				return admission.Denied(err.Error())
 			}
 			hasResource = hasResource || found
+			used := found && containerUsesDevice(val, c)
+			usesDevice = usesDevice || used
+			isolated = isolated || used && val.CommonWord() != googletpu.GoogleTPUCommonWord
 		}
 	}
 
@@ -127,9 +148,12 @@ func (h *webhook) Handle(ctx context.Context, req admission.Request) admission.R
 			found, err := val.MutateAdmission(c, pod)
 			if err != nil {
 				klog.Errorf("validating pod failed:%s", err.Error())
-				return admission.Errored(http.StatusInternalServerError, err)
+				return admission.Denied(err.Error())
 			}
 			hasResource = hasResource || found
+			used := found && containerUsesDevice(val, c)
+			usesDevice = usesDevice || used
+			isolated = isolated || used && val.CommonWord() != googletpu.GoogleTPUCommonWord
 		}
 	}
 	// Delivery must precede GPU-using init containers. Reorder only after all
@@ -158,7 +182,7 @@ func (h *webhook) Handle(ctx context.Context, req admission.Request) admission.R
 			return admission.Denied(err.Error())
 		}
 	}
-	if hasPrivileged && hasResource {
+	if hasPrivileged && isolated {
 		klog.Warningf(template+" - Denying admission as container %s is privileged", pod.Namespace, pod.Name, pod.UID, privilegedName)
 		tracing.SetError(span, fmt.Sprintf("container %s is privileged", privilegedName))
 		return admission.Denied(fmt.Sprintf("container %s is privileged", privilegedName))
@@ -169,11 +193,18 @@ func (h *webhook) Handle(ctx context.Context, req admission.Request) admission.R
 		//return admission.Allowed("no resource found")
 	} else if len(config.SchedulerName) > 0 {
 		pod.Spec.SchedulerName = config.SchedulerName
-		if pod.Spec.NodeName != "" {
+		if pod.Spec.NodeName != "" && usesDevice {
 			klog.Infof(template+" - Pod already has node assigned", pod.Namespace, pod.Name, pod.UID)
 			tracing.SetError(span, "pod has node assigned")
 			return admission.Denied("pod has node assigned")
 		}
+	}
+	// Known only now that a pod requesting a device names this scheduler. A pod
+	// that requests none may use a key as plain as assigned-containers.
+	if annotation, found := vendorSchedulerAnnotation(pod); found {
+		klog.Warningf(template+" - Denying admission as pod presets %s", pod.Namespace, pod.Name, pod.UID, annotation)
+		tracing.SetError(span, "pod presets "+annotation)
+		return admission.Denied(fmt.Sprintf("annotation %s is written by the scheduler and cannot be set when creating a pod", annotation))
 	}
 	if err := fitResourceQuota(pod); err != nil {
 		tracing.SetError(span, err.Error())
@@ -218,6 +249,49 @@ func (h *webhook) handleUpdate(ctx context.Context, req admission.Request, pod *
 			return admission.Denied(err.Error())
 		}
 	}
+	// Container resources cannot change, so the request says whether this is
+	// a RemoteGPU pod even when its labels have been edited.
+	remoteGPU := remotegpu.PodRequestsRemoteGPU(oldPod) || remotegpu.PodRequestsRemoteGPU(pod)
+	// Reconcile finds a RemoteGPU pod's Lupine server through this label, so a
+	// pod that drops it has its server deleted while it still runs.
+	if remoteGPU && oldPod.Labels[remotegpu.RemoteGPUPodLabel] == "true" && pod.Labels[remotegpu.RemoteGPUPodLabel] != "true" && !canWriteNodes(ctx, req.UserInfo) {
+		klog.Warningf(template+" - Denying update as %s removes %s from a RemoteGPU pod", pod.Namespace, pod.Name, pod.UID, req.UserInfo.Username, remotegpu.RemoteGPUPodLabel)
+		return admission.Denied(fmt.Sprintf("label %s cannot be removed from a pod requesting %s", remotegpu.RemoteGPUPodLabel, remotegpu.RemoteGPUResourceCount))
+	}
+	// The skip label decides whether this webhook sees the pod at all.
+	// Kubernetes calls the webhook when either object matches its selector,
+	// so both changes are seen here. Dropping the label would let annotations
+	// that admission never checked through, and adding it would let the pod
+	// rewrite its allocation in later updates the webhook no longer sees. A
+	// RemoteGPU pod is held to this before its allocation is written, since
+	// the annotations come later and the label would already hide them. It is
+	// known by its request, as its hami.io/remote-gpu label may be gone.
+	if skipped, skips := oldPod.Labels[remotegpu.WebhookSkipLabel] == remotegpu.WebhookSkipValue, pod.Labels[remotegpu.WebhookSkipLabel] == remotegpu.WebhookSkipValue; skipped != skips {
+		guarded, found := schedulerOwnedAnnotation(pod)
+		if !found {
+			guarded, found = vendorSchedulerAnnotation(pod)
+		}
+		if !found && remoteGPU {
+			guarded, found = "a request for "+remotegpu.RemoteGPUResourceCount, true
+		} else if !found && (oldPod.Labels[remotegpu.RemoteGPUPodLabel] == "true" || pod.Labels[remotegpu.RemoteGPUPodLabel] == "true") {
+			guarded, found = "label "+remotegpu.RemoteGPUPodLabel, true
+		}
+		if found && !canWriteNodes(ctx, req.UserInfo) {
+			verb := "removed from"
+			if skips {
+				verb = "added to"
+			}
+			klog.Warningf(template+" - Denying update as %s changes %s on a pod carrying %s", pod.Namespace, pod.Name, pod.UID, req.UserInfo.Username, remotegpu.WebhookSkipLabel, guarded)
+			return admission.Denied(fmt.Sprintf("label %s cannot be %s a pod carrying %s", remotegpu.WebhookSkipLabel, verb, guarded))
+		}
+	}
+	// Backends read the request of a placed pod, one with hami.io/vgpu-node, such
+	// as its MPS v3 request or sharing mode.
+	// Known gap: an update through pods/status does not reach this webhook and can still change it.
+	if key, changed := changedPlacedRequest(oldPod, pod); changed {
+		klog.Warningf(template+" - Denying update as %s changes %s on a placed pod", pod.Namespace, pod.Name, pod.UID, req.UserInfo.Username, key)
+		return admission.Denied(fmt.Sprintf("%s cannot be changed after %s is set", key, util.AssignedNodeAnnotations))
+	}
 	annotation, changed := changedSchedulerOwnedAnnotation(oldPod, pod)
 	if !changed {
 		return admission.Allowed("no scheduler-owned annotation changed")
@@ -234,6 +308,23 @@ func (h *webhook) handleUpdate(ctx context.Context, req admission.Request, pod *
 		return denySchedulerOwnedAnnotation(pod, req.UserInfo.Username, annotation)
 	}
 	return admission.Allowed("scheduler-owned annotation changed by a HAMi component")
+}
+
+// usesOtherScheduler reports whether the webhook leaves the pod to another scheduler.
+func usesOtherScheduler(pod *corev1.Pod) bool {
+	return pod.Spec.SchedulerName != "" &&
+		(pod.Spec.SchedulerName != corev1.DefaultSchedulerName || !config.ForceOverwriteDefaultScheduler) &&
+		(len(config.SchedulerName) == 0 || pod.Spec.SchedulerName != config.SchedulerName)
+}
+
+// usesThisScheduler reports whether an admitted pod goes to this scheduler.
+// Unlike with usesOtherScheduler, one left on default-scheduler because it
+// requests no device does not count.
+func usesThisScheduler(pod *corev1.Pod) bool {
+	if len(config.SchedulerName) == 0 {
+		return !usesOtherScheduler(pod)
+	}
+	return pod.Spec.SchedulerName == config.SchedulerName
 }
 
 func remoteGPUSelectorChanged(oldPod, pod *corev1.Pod) bool {
@@ -284,6 +375,14 @@ func schedulerOwnedAnnotationKeys() []string {
 		util.AssignedNodeAnnotations,
 		util.BindTimeAnnotations,
 		util.DeviceBindPhase,
+		util.AssignedTimeAnnotations,
+		util.AllocationIDAnnotation,
+		util.SuperpodAdmittedTotalAnnotation,
+		nvidia.MigAllocationsAnnotation,
+		// A RemoteGPU pod's Lupine server is rebuilt from these, so a changed
+		// value would start it on another port or with other cards.
+		remotegpu.LupineServerAnno,
+		remotegpu.ServerDevicesAnno,
 	}
 	for _, perDevice := range []map[string]string{device.InRequestDevices, device.SupportDevices} {
 		for _, key := range perDevice {
@@ -294,6 +393,10 @@ func schedulerOwnedAnnotationKeys() []string {
 		keys = append(keys, aliases...)
 	}
 	return keys
+}
+
+func isSchedulerOwnedAnnotationPrefix(key string) bool {
+	return strings.HasPrefix(key, remotegpu.VisibleDevicesAnnoPrefix)
 }
 
 // schedulerOwnedAnnotation reports an annotation the scheduler writes after a
@@ -307,15 +410,91 @@ func schedulerOwnedAnnotation(pod *corev1.Pod) (string, bool) {
 			return key, true
 		}
 	}
+	for _, key := range slices.Sorted(maps.Keys(pod.Annotations)) {
+		if isSchedulerOwnedAnnotationPrefix(key) {
+			return key, true
+		}
+	}
+	return "", false
+}
+
+// vendorSchedulerAnnotationKeys lists annotations the scheduler writes for a
+// vendor's device plugin, which serves devices from them. The vendor's own
+// scheduler writes the same keys on the pods it places, so they are guarded
+// only on pods this scheduler places.
+func vendorSchedulerAnnotationKeys() []string {
+	return []string{
+		// Enflame's gcushare device plugin picks the card, the DRS profile
+		// and the pod to serve first from these.
+		enflame.PodHasAssignedGCU,
+		enflame.PodAssignedGCUTime,
+		enflame.PodAssignedGCUIdx,
+		enflame.PodAssignedGCUID,
+		enflame.PodAssignedGCUMin,
+		enflame.PodRequestGCUSize,
+		enflame.AssignedContainers,
+		// Cambricon's device plugin creates the sMLU from the card, cores
+		// and memory in the profile, for the pod it finds not yet assigned.
+		cambricon.DsmluProfile,
+		cambricon.DsmluResourceAssigned,
+		// The plugin writes this one itself and destroys the sMLU it names
+		// when the pod is deleted, so a forged value destroys another pod's.
+		cambricon.DsmluProfileAndInstance,
+		// MetaX's sGPU device plugin allocates devices from the serialized
+		// allocation list and predicate time written by the scheduler.
+		metax.MetaxAllocatedSDevices,
+		metax.MetaxPredicateTime,
+		// Mthreads's device plugin reads the assigned GPU index, node and
+		// predicate time written by the scheduler.
+		mthreads.MthreadsAssignedGPUIndex,
+		mthreads.MthreadsPredicateTime,
+		mthreads.MthreadsAssignedNode,
+		// AWS Neuron's device plugin allocates cores/devices from the IDs,
+		// resource type, node and timestamp written by the scheduler.
+		// NEURON_ALLOCATED is left out: it does not pick a device, and the
+		// plugin may not patch nodes, so guarding it would lock the plugin out.
+		awsneuron.AWSNeuronResourceType,
+		awsneuron.AWSNeuronAssignedIndex,
+		awsneuron.AWSNeuronPredicateTime,
+		awsneuron.AWSNeuronAssignedNode,
+	}
+}
+
+// vendorSchedulerAnnotation reports a vendor annotation carried by a pod this
+// scheduler places.
+func vendorSchedulerAnnotation(pod *corev1.Pod) (string, bool) {
+	if !usesThisScheduler(pod) {
+		return "", false
+	}
+	for _, key := range vendorSchedulerAnnotationKeys() {
+		if _, ok := pod.Annotations[key]; ok {
+			return key, true
+		}
+	}
 	return "", false
 }
 
 // changedSchedulerOwnedAnnotation reports a scheduler-owned annotation the
 // update adds, rewrites or drops.
 func changedSchedulerOwnedAnnotation(oldPod, newPod *corev1.Pod) (string, bool) {
+	// A key added or dropped with an empty value is a change too.
 	for _, key := range schedulerOwnedAnnotationKeys() {
-		if oldPod.Annotations[key] != newPod.Annotations[key] {
+		if valueChanged(oldPod.Annotations, newPod.Annotations, key) {
 			return key, true
+		}
+	}
+	for _, annos := range []map[string]string{oldPod.Annotations, newPod.Annotations} {
+		for _, key := range slices.Sorted(maps.Keys(annos)) {
+			if isSchedulerOwnedAnnotationPrefix(key) && valueChanged(oldPod.Annotations, newPod.Annotations, key) {
+				return key, true
+			}
+		}
+	}
+	if usesThisScheduler(newPod) {
+		for _, key := range vendorSchedulerAnnotationKeys() {
+			if valueChanged(oldPod.Annotations, newPod.Annotations, key) {
+				return key, true
+			}
 		}
 	}
 	// Not in schedulerOwnedAnnotationKeys, so a pod created with this one is
@@ -355,14 +534,33 @@ func fitResourceQuota(pod *corev1.Pod) error {
 
 		// Ask the backend what the pod is requesting rather than reading the
 		// container spec here. It applies its own memory factor, defaults and
-		// template rounding, which is what the scheduler later records as used,
-		// so this keeps admission and the scheduler on the same numbers.
+		// template rounding, which is what the scheduler later records as used.
+		//
+		// This is only a lower bound on the eventual quota charge: it runs
+		// before placement, so podDeviceRequestTotal returns the peak at one
+		// time, while Filter sums the per-device reservations held for the
+		// pod's whole life (see PodQuotaUsage). Passing here does not
+		// guarantee Filter's quota check passes.
 		memoryReq, coresReq, err := podDeviceRequestTotal(pod, dev)
 		if err != nil {
 			return err
 		}
 		if memoryReq == 0 && coresReq == 0 {
 			continue
+		}
+		if deviceName == amd.AMDDevice {
+			// AMD requests cores as a percentage, but its core quota counts
+			// compute units, and the GPU that converts one into the other is
+			// not chosen yet. Count the one unit any percentage books at least,
+			// so a quota that is used up or 0 still denies the pod. Fit checks
+			// the units of the chosen GPUs.
+			coresReq = min(coresReq, 1)
+		}
+		if deviceName == metax.MetaxSGPUDevice && pod.Annotations[metax.MetaxSGPUAppClass] == metax.Online {
+			// Metax sGPU online pods are charged 0 cores in Fit and
+			// AddResourceUsage, whereas GenerateResourceRequests has no access
+			// to pod annotations and defaults to 100.
+			coresReq = 0
 		}
 
 		klog.V(5).Infof("Checking quota for device %s: memory %d, cores %d", deviceName, memoryReq, coresReq)
@@ -464,4 +662,14 @@ func podDeviceRequestTotal(pod *corev1.Pod, dev device.Devices) (memory, cores i
 
 	return max(initPeakMemoryReq, sidecarMemoryReq+appMemoryReq),
 		max(initPeakCoresReq, sidecarCoresReq+appCoresReq), nil
+}
+
+// containerUsesDevice reports whether a container that a backend recognized
+// during admission asks that backend for at least one device. A count of zero,
+// such as nvidia.com/gpu: 0 left in a chart, names the resource without using
+// it, so the backend builds an empty request. A request the backend cannot build
+// counts as a use: the scheduler reports that error when it filters the pod.
+func containerUsesDevice(dev device.Devices, ctr *corev1.Container) bool {
+	request, err := dev.GenerateResourceRequests(ctr)
+	return err != nil || request.Nums > 0
 }

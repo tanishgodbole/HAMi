@@ -244,6 +244,13 @@ func tecoAllocatableNode(name, cores, registerAnno string) corev1.Node {
 }
 
 func TestCheckHealth(t *testing.T) {
+	// CheckHealth remembers each node's register annotation for the whole
+	// process. Forget these nodes before and after the test, or a second run
+	// (go test -count=2) sees them as already registered.
+	for _, name := range []string{"teco-first-sight", "teco-annotation-change", "teco-core-ids", "teco-mixed", "teco-all-unhealthy", "teco-malformed"} {
+		device.ForgetRegisteredDevices(TecoDevice, name)
+		t.Cleanup(func() { device.ForgetRegisteredDevices(TecoDevice, name) })
+	}
 	dev := newTeco()
 
 	t.Run("no resource on the node", func(t *testing.T) {
@@ -383,6 +390,11 @@ func TestGenerateResourceRequests(t *testing.T) {
 }
 
 func TestFit(t *testing.T) {
+	used := func(d *device.DeviceUsage) *device.DeviceUsage {
+		d.Used = 1
+		return d
+	}
+	mutex := map[string]string{"hami.io/gpu-scheduler-policy": "mutex"}
 	tests := []struct {
 		name        string
 		devices     []*device.DeviceUsage
@@ -550,6 +562,22 @@ func TestFit(t *testing.T) {
 			want:      0,
 			fit:       false,
 			reasonKey: common.CardInsufficientCore,
+		},
+		{
+			name:        "mutex rejects a card another pod uses",
+			devices:     []*device.DeviceUsage{used(tecoUsage("g0", 4, 0b0001))},
+			want:        2,
+			annotations: mutex,
+			fit:         false,
+			reasonKey:   common.ExclusiveDeviceAllocateConflict,
+		},
+		{
+			name:        "mutex picks the idle card",
+			devices:     []*device.DeviceUsage{used(tecoUsage("g0", 4, 0b0001)), tecoUsage("g1", 4, 0)},
+			want:        2,
+			annotations: mutex,
+			fit:         true,
+			wantCores:   map[string]int64{"g1": 0b0011},
 		},
 	}
 
@@ -780,4 +808,53 @@ func TestCommonWordAndResourceNames(t *testing.T) {
 	dev := newTeco()
 	assert.Equal(t, dev.CommonWord(), TecoCommonWord)
 	assert.Equal(t, dev.GetResourceNames().ResourceCountName, "tecorigin.com/gpucore")
+}
+
+func TestFitChecksUUIDBeforeCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		annotations map[string]string
+		wantReason  string
+	}{
+		{
+			name:        "excluded full card reports CardUUIDMismatch",
+			annotations: map[string]string{TecoNoUseUUID: "teco-0"},
+			wantReason:  common.GenReason(map[string]int{common.CardUUIDMismatch: 1}, 1),
+		},
+		{
+			name:        "use-uuid mismatch on full card reports CardUUIDMismatch",
+			annotations: map[string]string{TecoUseUUID: "teco-1"},
+			wantReason:  common.GenReason(map[string]int{common.CardUUIDMismatch: 1}, 1),
+		},
+		{
+			name:        "matching full card reports CardTimeSlicingExhausted",
+			annotations: map[string]string{TecoUseUUID: "teco-0"},
+			wantReason:  common.GenReason(map[string]int{common.CardTimeSlicingExhausted: 1}, 1),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dev := newTeco()
+			devices := []*device.DeviceUsage{
+				{
+					ID:        "teco-0",
+					Index:     0,
+					Count:     1,
+					Used:      1,
+					Totalcore: 0b1111,
+					Health:    true,
+					Type:      TecoCommonWord,
+				},
+			}
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "pod-uuid-test",
+					Annotations: tc.annotations,
+				},
+			}
+			req := device.ContainerDeviceRequest{TotalCoresreq: 1, Type: TecoCommonWord}
+			fit, _, reason := dev.Fit(devices, req, pod, &device.NodeInfo{}, &device.PodDevices{})
+			assert.Equal(t, fit, false)
+			assert.Equal(t, reason, tc.wantReason)
+		})
+	}
 }

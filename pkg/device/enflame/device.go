@@ -124,9 +124,20 @@ func (dev *EnflameDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod)
 	}
 
 	// Direct DRS API: enflame.com/drs-gcu
+	// An explicit zero count asks for no DRS slice. GenerateResourceRequests
+	// then falls through to the memory/core path, so admission does the same
+	// instead of denying every pod that templates its count down to 0. A zero
+	// count alone still routes the pod here, like the other backends.
+	zeroDRS := ok && count.Sign() == 0
+	if zeroDRS {
+		ok = false
+	}
 	if ok {
 		if count.Value() <= 0 {
 			return false, fmt.Errorf("%s must be greater than 0", EnflameResourceNameDRSGCU)
+		}
+		if isInitContainer(ctr, p) {
+			return true, initContainerSliceError(ctr)
 		}
 		if _, exists := ctr.Resources.Limits[resourceCount]; !exists {
 			ctr.Resources.Limits[resourceCount] = count
@@ -141,13 +152,16 @@ func (dev *EnflameDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod)
 	memReq, hasMem := getContainerResourceRequest(ctr, corev1.ResourceName(EnflameResourceNameGCUMemory))
 	coreReq, hasCore := getContainerResourceRequest(ctr, corev1.ResourceName(EnflameResourceNameGCUCore))
 	if !hasMem && !hasCore {
-		return false, nil
+		return zeroDRS, nil
 	}
 	if hasMem && memReq <= 0 {
 		return false, fmt.Errorf("%s must be greater than 0", EnflameResourceNameGCUMemory)
 	}
 	if hasCore && (coreReq < 0 || coreReq > 100) {
 		return false, fmt.Errorf("%s must be in range [0,100]", EnflameResourceNameGCUCore)
+	}
+	if isInitContainer(ctr, p) {
+		return true, initContainerSliceError(ctr)
 	}
 	if hasMem {
 		memQty := ctr.Resources.Limits[corev1.ResourceName(EnflameResourceNameGCUMemory)]
@@ -176,6 +190,28 @@ func (dev *EnflameDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod)
 	return true, nil
 }
 
+// isInitContainer reports whether ctr is one of p's init containers. Container
+// names are unique across a pod.
+func isInitContainer(ctr *corev1.Container, p *corev1.Pod) bool {
+	if p == nil {
+		return false
+	}
+	for i := range p.Spec.InitContainers {
+		if p.Spec.InitContainers[i].Name == ctr.Name {
+			return true
+		}
+	}
+	return false
+}
+
+// initContainerSliceError explains why an init container cannot have a slice.
+// The Enflame device plugin looks for the container an Allocate call is for,
+// and its slice, among the regular containers only, so the slice of an init
+// container is never served and the pod fails on its node.
+func initContainerSliceError(ctr *corev1.Container) error {
+	return fmt.Errorf("init container %q cannot request an Enflame vGCU slice: the Enflame device plugin only serves regular containers", ctr.Name)
+}
+
 func (dev *EnflameDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo, error) {
 	capacityRaw, ok := n.Annotations[GCUDrsCapacity]
 	if !ok {
@@ -195,6 +231,12 @@ func (dev *EnflameDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo, 
 		if memGB > maxMemGB {
 			maxMemGB = memGB
 		}
+	}
+	// No cards is a valid report: it lets the scheduler drop the cached ones.
+	// A plugin with no cards may leave the profiles out, but profiles it does
+	// send must still be valid.
+	if len(spec.Devices) == 0 && (len(spec.Profiles) == 0 || maxSlice > 0) {
+		return []*device.DeviceInfo{}, nil
 	}
 	if maxSlice <= 0 {
 		return []*device.DeviceInfo{}, fmt.Errorf("no valid drs profiles found on node %s", n.Name)
@@ -238,9 +280,6 @@ func (dev *EnflameDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo, 
 				"maxSlice": maxSlice,
 			},
 		})
-	}
-	if len(nodedevices) == 0 {
-		return []*device.DeviceInfo{}, fmt.Errorf("no drs devices found on node %s", n.Name)
 	}
 	return nodedevices, nil
 }
@@ -366,6 +405,10 @@ func (dev *EnflameDevices) GenerateResourceRequests(ctr *corev1.Container) (devi
 			klog.ErrorS(nil, "enflame drs request is not a plain integer", "container", ctr.Name, "request", v.String())
 			return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "enflame", Reason: fmt.Sprintf("drs request %s is not a plain integer", v.String())}
 		}
+		if n < 0 {
+			klog.ErrorS(nil, "enflame drs request is out of range", "container", ctr.Name, "request", n)
+			return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "enflame", Reason: fmt.Sprintf("drs request %d is out of range", n)}
+		}
 		if n > 0 {
 			klog.Info("Found enflame devices")
 			return device.ContainerDeviceRequest{
@@ -381,6 +424,14 @@ func (dev *EnflameDevices) GenerateResourceRequests(ctr *corev1.Container) (devi
 	coreReq, hasCore := getContainerResourceRequest(ctr, corev1.ResourceName(EnflameResourceNameGCUCore))
 	if !hasMem && !hasCore {
 		return device.ContainerDeviceRequest{}, nil
+	}
+	if hasMem && memReq <= 0 {
+		memQty, ok := ctr.Resources.Limits[corev1.ResourceName(EnflameResourceNameGCUMemory)]
+		if !ok {
+			memQty = ctr.Resources.Requests[corev1.ResourceName(EnflameResourceNameGCUMemory)]
+		}
+		klog.ErrorS(nil, "gcu memory request is out of range", "container", ctr.Name, "request", memQty.String())
+		return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "enflame", Reason: fmt.Sprintf("gcu memory request %s is out of range", memQty.String())}
 	}
 	if hasCore && (coreReq < 0 || coreReq > 100) {
 		klog.ErrorS(nil, "gcu core request is out of range (must be 0-100)", "container", ctr.Name, "request", coreReq)
@@ -460,6 +511,19 @@ func (enf *EnflameDevices) Fit(devices []*device.DeviceUsage, request device.Con
 	profileMemoryMiB := profile.MemoryGB * 1024
 	profileCorePercent := profile.CorePercent
 	profileSlices := profile.Size
+	// The device plugin creates the DRS slice of every container of the pod
+	// on the one card PatchAnnotations writes to gcu-assigned-index. A later
+	// container has to go on the card an earlier one holds, and the first one
+	// has to pick a card with room for the whole pod.
+	podCard, pinned := enf.podDRSCard(allocated)
+	needSlices, needMemoryMiB, needCorePercent := profileSlices, profileMemoryMiB, profileCorePercent
+	if !pinned {
+		if podSlices, memoryMiB, corePercent, ok := enf.podDRSDemand(devices, pod); ok {
+			needSlices = max(needSlices, podSlices)
+			needMemoryMiB = max(needMemoryMiB, memoryMiB)
+			needCorePercent = max(needCorePercent, corePercent)
+		}
+	}
 
 	for i, v := range slices.Backward(devices) {
 		dev := v
@@ -480,27 +544,33 @@ func (enf *EnflameDevices) Fit(devices []*device.DeviceUsage, request device.Con
 			klog.V(5).InfoS(common.CardUUIDMismatch, "pod", klog.KObj(pod), "device", dev.ID, "current device info is:", *dev)
 			continue
 		}
+		if pinned && dev.ID != podCard {
+			reason[common.CardNotFoundCustomFilterRule]++
+			klog.V(5).InfoS("enflame drs card is not the one the pod holds", "pod", klog.KObj(pod), "device", dev.ID, "pod card", podCard)
+			continue
+		}
 
 		// The whole profile has to fit: a 3 slice profile needs 3 free slices,
 		// not just one.
-		if dev.Count-dev.Used < profileSlices {
+		if dev.Count-dev.Used < needSlices {
 			reason[common.CardTimeSlicingExhausted]++
-			klog.V(5).InfoS(common.CardTimeSlicingExhausted, "pod", klog.KObj(pod), "device", dev.ID, "count", dev.Count, "used", dev.Used, "request slices", profileSlices)
+			klog.V(5).InfoS(common.CardTimeSlicingExhausted, "pod", klog.KObj(pod), "device", dev.ID, "count", dev.Count, "used", dev.Used, "request slices", needSlices)
 			continue
 		}
-		if isMutex && dev.Used > 0 {
+		// The pod's own earlier containers do not make its card used.
+		if isMutex && !pinned && dev.Used > 0 {
 			reason[common.ExclusiveDeviceAllocateConflict]++
 			klog.V(5).InfoS(common.ExclusiveDeviceAllocateConflict, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "used", dev.Used)
 			continue
 		}
-		if dev.Totalmem-dev.Usedmem < profileMemoryMiB {
+		if dev.Totalmem-dev.Usedmem < needMemoryMiB {
 			reason[common.CardInsufficientMemory]++
-			klog.V(5).InfoS(common.CardInsufficientMemory, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "device total memory", dev.Totalmem, "device used memory", dev.Usedmem, "request memory", profileMemoryMiB)
+			klog.V(5).InfoS(common.CardInsufficientMemory, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "device total memory", dev.Totalmem, "device used memory", dev.Usedmem, "request memory", needMemoryMiB)
 			continue
 		}
-		if dev.Totalcore > 0 && dev.Totalcore-dev.Usedcores < profileCorePercent {
+		if dev.Totalcore > 0 && dev.Totalcore-dev.Usedcores < needCorePercent {
 			reason[common.CardInsufficientCore]++
-			klog.V(5).InfoS(common.CardInsufficientCore, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "device total core", dev.Totalcore, "device used core", dev.Usedcores, "request cores", profileCorePercent)
+			klog.V(5).InfoS(common.CardInsufficientCore, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "device total core", dev.Totalcore, "device used core", dev.Usedcores, "request cores", needCorePercent)
 			continue
 		}
 		if !device.FitPodQuota(pod, allocated, EnflameVGCUDevice, tmpDevs[k.Type], device.ContainerDevice{
@@ -544,6 +614,52 @@ func (enf *EnflameDevices) Fit(devices []*device.DeviceUsage, request device.Con
 		klog.V(5).InfoS(common.AllocatedCardsInsufficientRequest, "pod", klog.KObj(pod), "request", originReq, "allocated", len(tmpDevs))
 	}
 	return false, tmpDevs, common.GenReason(reason, len(devices))
+}
+
+// podDRSCard returns the card an earlier container of the pod holds. It is
+// the card PatchAnnotations writes to gcu-assigned-index.
+func (enf *EnflameDevices) podDRSCard(allocated *device.PodDevices) (string, bool) {
+	if allocated == nil {
+		return "", false
+	}
+	for _, ctrdevs := range (*allocated)[EnflameVGCUDevice] {
+		if len(ctrdevs) > 0 {
+			return ctrdevs[0].UUID, true
+		}
+	}
+	return "", false
+}
+
+// podDRSDemand returns the most slices, memory and cores the pod holds at once
+// on its card. Sidecars keep theirs while the later containers run, an ordinary
+// init container gives them back. It reports false when a container's request
+// has no matching profile, since Fit refuses that container anyway.
+func (enf *EnflameDevices) podDRSDemand(devices []*device.DeviceUsage, pod *corev1.Pod) (int64, int64, int64, bool) {
+	if pod == nil {
+		return 0, 0, 0, false
+	}
+	var running, peak [3]int64
+	for i, ctr := range slices.Concat(pod.Spec.InitContainers, pod.Spec.Containers) {
+		req, err := enf.GenerateResourceRequests(&ctr)
+		if err != nil || req.Nums == 0 {
+			continue
+		}
+		p, ok := enf.selectProfileByRequest(devices, req)
+		if !ok || p.Size <= 0 || p.CorePercent < 0 || p.MemoryGB <= 0 || p.MemoryGB > math.MaxInt64/1024 {
+			return 0, 0, 0, false
+		}
+		stays := i >= len(pod.Spec.InitContainers) || util.IsSidecarContainer(&ctr)
+		for d, n := range [3]int64{p.Size, p.MemoryGB * 1024, p.CorePercent} {
+			if running[d] > math.MaxInt64-n {
+				return 0, 0, 0, false
+			}
+			peak[d] = max(peak[d], running[d]+n)
+			if stays {
+				running[d] += n
+			}
+		}
+	}
+	return peak[0], peak[1], peak[2], true
 }
 
 func (dev *EnflameDevices) GetResourceNames() device.ResourceNames {

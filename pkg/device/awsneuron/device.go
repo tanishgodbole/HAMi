@@ -82,6 +82,14 @@ func (dev *AWSNeuronDevices) CommonWord() string {
 func (dev *AWSNeuronDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool, error) {
 	count, countRequested := resourceQuantity(ctr, corev1.ResourceName(dev.resourceCountName))
 	if countRequested {
+		// An explicit zero count with no NeuronCore request asks for no
+		// device, which is how GenerateResourceRequests reads it too. Denying
+		// it would reject every pod that templates its count down to 0.
+		if n, isInt := count.AsInt64(); isInt && n == 0 {
+			if _, coreRequested := resourceQuantity(ctr, corev1.ResourceName(dev.resourceCoreName)); !coreRequested {
+				return true, nil
+			}
+		}
 		_, err := validateResourceRequest(count, dev.resourceCountName)
 		return err == nil, err
 	}
@@ -546,17 +554,28 @@ func (neuron *AWSNeuronDevices) Fit(devices []*device.DeviceUsage, request devic
 		k.Nums = deviceCount
 	}
 	if k.Nums > 1 {
-		uuidMismatches := 0
+		excluded := 0
 		candidates := make([]*device.DeviceUsage, len(devices))
 		for i, candidate := range devices {
 			copy := candidate.DeepCopy()
-			if !device.CheckUUID(pod.GetAnnotations(), copy.ID, AWSNeuronUseUUID, AWSNeuronNoUseUUID, neuron.CommonWord()) {
-				uuidMismatches++
-				copy.Health = false
-				klog.V(5).InfoS(common.CardUUIDMismatch, "pod", klog.KObj(pod), "device", copy.ID)
+			why := ""
+			switch {
+			case !copy.Health:
+				why = common.CardNotHealth
+			case !device.CheckUUID(pod.GetAnnotations(), copy.ID, AWSNeuronUseUUID, AWSNeuronNoUseUUID, neuron.CommonWord()):
+				why = common.CardUUIDMismatch
+			case copy.Count <= copy.Used:
+				why = common.CardTimeSlicingExhausted
+			case isMutex && copy.Used > 0:
+				why = common.ExclusiveDeviceAllocateConflict
+			case remainingCores == 0 && copy.Used > 0, copy.Totalcore != 0 && copy.Totalcore&^copy.Usedcores == 0:
+				why = common.CardInsufficientCore
 			}
-			if isMutex && copy.Used > 0 {
+			if why != "" {
+				excluded++
+				reason[why]++
 				copy.Health = false
+				klog.V(5).InfoS(why, "pod", klog.KObj(pod), "device", copy.ID)
 			}
 			candidates[i] = copy
 		}
@@ -565,10 +584,9 @@ func (neuron *AWSNeuronDevices) Fit(devices []*device.DeviceUsage, request devic
 			alloc, masks = graphSelect(candidates, int(k.Nums)+1, remainingCores)
 		}
 		if len(alloc) == 0 {
-			reason[common.NumaNotFit]++
-			klog.V(5).InfoS(common.NumaNotFit, "pod", klog.KObj(pod), "device", devices, "request nums", k.Nums, "numa")
-			if uuidMismatches > 0 {
-				reason[common.CardUUIDMismatch] += uuidMismatches
+			if excluded == 0 || len(devices)-excluded >= int(k.Nums) {
+				reason[common.NumaNotFit]++
+				klog.V(5).InfoS(common.NumaNotFit, "pod", klog.KObj(pod), "device", devices, "request nums", k.Nums, "numa")
 			}
 			return false, tmpDevs, common.GenReason(reason, len(devices))
 		}

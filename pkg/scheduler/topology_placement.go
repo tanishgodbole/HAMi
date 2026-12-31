@@ -23,7 +23,9 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 
 	"github.com/Project-HAMi/HAMi/pkg/device/common"
@@ -39,15 +41,16 @@ const (
 	unlimitedTier = -1
 )
 
-// topologyGroupLabels identify the distributed job a pod belongs to. They cover
-// the usual training operators: Kubeflow and most job controllers set job-name,
-// Volcano sets volcano.sh/job-name, and the scheduler-plugins PodGroup label
-// names the gang.
+// topologyGroupLabels identify the distributed job a pod belongs to. PodGroup
+// and JobSet come first so jobs that share one gang are not split by a per-Job
+// job-name. Kubeflow and most job controllers set job-name, and Volcano sets
+// volcano.sh/job-name.
 var topologyGroupLabels = []string{
-	"job-name",
-	"training.kubeflow.org/job-name",
-	"volcano.sh/job-name",
 	util.PodGroupLabel,
+	"jobset.sigs.k8s.io/jobset-name",
+	"volcano.sh/job-name",
+	"training.kubeflow.org/job-name",
+	"job-name",
 }
 
 // topologyPlan is what one Filter call needs to apply the topology rules to one
@@ -58,6 +61,22 @@ type topologyPlan struct {
 	placed  []string
 	mode    string
 	highest int
+	// gangSize is the number of Pods that must be placed together. It is 1
+	// unless the Pod opts in with the gang size annotation, in which case the
+	// hard filter proves that one allowed domain can hold the whole gang.
+	gangSize int
+	// placedMembers counts the members of the group already bound, reserved
+	// by this scheduler, or finished while a sibling was recreated. A count rather than a node count matters when a node
+	// hosts more than one member of the group.
+	placedMembers int
+	// pending holds the group members that still wait for a node, in name
+	// order. The gang filter scores each of them with its own device request,
+	// so that a heterogeneous gang is not measured with the request of the Pod
+	// being scheduled first.
+	pending []*corev1.Pod
+	// placedPods are the bound or reserved group members, used by the gang
+	// filter to apply hostname anti-affinity against siblings already on a node.
+	placedPods []*corev1.Pod
 }
 
 // topologyRequirement reads the per-pod topology requirement. The feature is
@@ -117,6 +136,11 @@ func topologyGroupKey(pod *corev1.Pod) string {
 	if name := strings.TrimSpace(pod.Annotations[util.TopologyGroupAnnotationKey]); name != "" {
 		return pod.Namespace + "/" + name
 	}
+	if sg := pod.Spec.SchedulingGroup; sg != nil && sg.PodGroupName != nil {
+		if name := strings.TrimSpace(*sg.PodGroupName); name != "" {
+			return pod.Namespace + "/" + util.PodGroupLabel + "/" + name
+		}
+	}
 	for _, label := range topologyGroupLabels {
 		if name := strings.TrimSpace(pod.Labels[label]); name != "" {
 			return pod.Namespace + "/" + label + "/" + name
@@ -130,13 +154,16 @@ func topologyGroupKey(pod *corev1.Pod) string {
 	return ""
 }
 
-// topologyGroupPlacement collects the nodes the other members of group already
-// occupy. Reservations made by this scheduler count too: a Pod of a group placed
-// in this same scheduling round has to constrain its siblings before the API
-// server has observed it as bound. UIDs deduplicate the informer and the
-// reservation cache.
-func (s *Scheduler) topologyGroupPlacement(task *corev1.Pod, group string) []string {
+// topologyGroupPlacement collects the nodes and the number of Pods the other
+// members of group already occupy. Reservations made by this scheduler count
+// too: a Pod of a gang placed in this same scheduling round has to constrain
+// its siblings before the API server has observed it as bound. UIDs deduplicate
+// the informer and the reservation cache.
+func (s *Scheduler) topologyGroupPlacement(task *corev1.Pod, group string) ([]string, int, []*corev1.Pod, []*corev1.Pod) {
 	placed := make(map[string]struct{})
+	active := make(map[types.UID]*corev1.Pod)
+	activeNode := make(map[types.UID]string)
+	pending := make(map[types.UID]*corev1.Pod)
 	if s.podLister != nil {
 		pods, err := s.podLister.Pods(task.Namespace).List(labels.Everything())
 		if err != nil {
@@ -149,12 +176,15 @@ func (s *Scheduler) topologyGroupPlacement(task *corev1.Pod, group string) []str
 			if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
 				continue
 			}
-			if topologyGroupKey(pod) != group {
+			if !topologyGroupMember(task, pod, group) {
 				continue
 			}
 			if pod.Spec.NodeName == "" {
+				pending[pod.UID] = pod
 				continue
 			}
+			active[pod.UID] = pod
+			activeNode[pod.UID] = pod.Spec.NodeName
 			placed[pod.Spec.NodeName] = struct{}{}
 		}
 	}
@@ -165,24 +195,170 @@ func (s *Scheduler) topologyGroupPlacement(task *corev1.Pod, group string) []str
 		if info.DeletionTimestamp != nil {
 			continue
 		}
-		if topologyGroupKey(info.Pod) != group {
+		if info.Status.Phase == corev1.PodSucceeded || info.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		if !topologyGroupMember(task, info.Pod, group) {
 			continue
 		}
 		if info.NodeID == "" {
+			if _, ok := active[info.UID]; !ok {
+				pending[info.UID] = info.Pod
+			}
 			continue
 		}
+		delete(pending, info.UID)
+		active[info.UID] = info.Pod
+		activeNode[info.UID] = info.NodeID
 		placed[info.NodeID] = struct{}{}
 	}
-	if len(placed) == 0 {
-		return nil
+	pendingPods := make([]*corev1.Pod, 0, len(pending))
+	for _, pod := range pending {
+		pendingPods = append(pendingPods, pod)
 	}
-	return slices.Sorted(maps.Keys(placed))
+	slices.SortFunc(pendingPods, func(a, b *corev1.Pod) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	placedPods := make([]*corev1.Pod, 0, len(active))
+	for uid, pod := range active {
+		p := pod.DeepCopy()
+		if p.Spec.NodeName == "" {
+			p.Spec.NodeName = activeNode[uid]
+		}
+		placedPods = append(placedPods, p)
+	}
+	slices.SortFunc(placedPods, func(a, b *corev1.Pod) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	if len(placed) == 0 {
+		return nil, len(active), pendingPods, placedPods
+	}
+	return slices.Sorted(maps.Keys(placed)), len(active), pendingPods, placedPods
+}
+
+// topologyGroupMember reports whether pod shares task's group. A Pod without a
+// gang size, such as a CPU launcher with the same job label, is no gang member.
+// Incremental hard groups ignore peers that never opted into topology, so a
+// launcher on an unlabeled node cannot pin the workers there.
+func topologyGroupMember(task, pod *corev1.Pod, group string) bool {
+	if topologyGroupKey(pod) != group {
+		return false
+	}
+	if topologyGangSize(task) > 1 {
+		return topologyGangSize(pod) > 1
+	}
+	_, _, ok := topologyRequirement(pod)
+	return ok
+}
+
+// topologyFinishedMembers returns how many of the gang's missing members already
+// succeeded, given the number of its other live members. A Pod recreated after a
+// failure must not wait for siblings that will never run again. Without a live
+// sibling only Pods of the same controller, or Pods started after this one was
+// created, count: leftovers of an earlier run must not stand in for new members.
+func (s *Scheduler) topologyFinishedMembers(task *corev1.Pod, group string, size, bound, pending int) int {
+	missing := size - 1 - bound - pending
+	if missing <= 0 || s.podLister == nil {
+		return 0
+	}
+	pods, err := s.podLister.Pods(task.Namespace).List(labels.Everything())
+	if err != nil {
+		klog.ErrorS(err, "Failed to list pods for finished topology gang members", "namespace", task.Namespace)
+		return 0
+	}
+	owner := metav1.GetControllerOf(task)
+	finished := 0
+	for _, pod := range pods {
+		if pod.UID == task.UID || pod.Status.Phase != corev1.PodSucceeded || !topologyGroupMember(task, pod, group) {
+			continue
+		}
+		startedSince := pod.Status.StartTime != nil && !pod.Status.StartTime.Before(&task.CreationTimestamp)
+		if bound > 0 || startedSince || (owner != nil && metav1.IsControlledBy(pod, &metav1.ObjectMeta{UID: owner.UID})) {
+			finished++
+		}
+	}
+	// More finished Pods than free places belong to an earlier run, or to an
+	// earlier wave of a Job, and say nothing about the members still missing.
+	if finished > missing {
+		return 0
+	}
+	return finished
+}
+
+// topologyGangSize reads the optional gang size. A missing or malformed value,
+// including one above maxTopologyGangSize, keeps the previous incremental
+// behavior instead of turning a typo into a cluster-wide scheduling outage or
+// an unbounded capacity simulation.
+func topologyGangSize(task *corev1.Pod) int {
+	if task == nil {
+		return 1
+	}
+	raw := strings.TrimSpace(task.Annotations[util.TopologyGangSizeAnnotationKey])
+	if raw == "" {
+		return 1
+	}
+	size, err := strconv.Atoi(raw)
+	if err != nil || size < 1 || size > maxTopologyGangSize {
+		klog.ErrorS(nil, "Ignoring invalid topology gang size", "pod", klog.KObj(task), "gangSize", raw)
+		return 1
+	}
+	return size
+}
+
+// topologyHardGangLease reports whether pod is a hard-mode topology gang that
+// can take Domain Lease protection. Soft mode is ranking-only. Bind callers
+// must also consult topologyHardGangNeedsLease so ProtectBind runs only for
+// Filter admissions that actually claimed (or still own) a lease.
+func topologyHardGangLease(pod *corev1.Pod) (group string, size int, ok bool) {
+	if pod == nil {
+		return "", 0, false
+	}
+	size = topologyGangSize(pod)
+	if size <= 1 {
+		return "", size, false
+	}
+	group = topologyGroupKey(pod)
+	if group == "" {
+		return "", size, false
+	}
+	_, mode, reqOK := topologyRequirement(pod)
+	if !reqOK {
+		return group, size, false
+	}
+	if mode == "" {
+		mode = config.TopologyMode
+	}
+	return group, size, mode == util.TopologyModeHard
+}
+
+// topologyHardGangNeedsLease is true when Bind must ProtectBind for pod.
+// Bind requires a lease only when this replica already holds a claim for the group or Filter marked
+// this Pod as admitted. A live topology view alone is not enough: a
+// Pod filtered before a restart has no claim here and must still bind. Previously marked admissions keep the check even when the
+// topology view is later cleared (for example leadership loss).
+func (s *Scheduler) topologyHardGangNeedsLease(pod *corev1.Pod) (group string, size int, ok bool) {
+	group, size, ok = topologyHardGangLease(pod)
+	if !ok || s == nil {
+		return group, size, false
+	}
+	if s.topologyDomainLease != nil && s.topologyDomainLease.Owns(group) {
+		return group, size, true
+	}
+	s.allocLock.Lock()
+	admitted := s.topologyGangLeaseAdmitted[pod.UID] == group
+	s.allocLock.Unlock()
+	return group, size, admitted
 }
 
 // topologyPlanFor resolves the placement rules that apply to task, or nil when
 // the feature is off, the pod did not opt in, or the pod is part of no group.
 func (s *Scheduler) topologyPlanFor(task *corev1.Pod) *topologyPlan {
-	view := s.topologySnapshot()
+	return s.topologyPlanForView(task, s.topologySnapshot())
+}
+
+// topologyPlanForView is topologyPlanFor against an explicit hierarchy. Simulation
+// uses a view that also contains labeled request nodes the live snapshot may miss.
+func (s *Scheduler) topologyPlanForView(task *corev1.Pod, view *topologyView) *topologyPlan {
 	if view == nil {
 		return nil
 	}
@@ -199,12 +375,19 @@ func (s *Scheduler) topologyPlanFor(task *corev1.Pod) *topologyPlan {
 	if group == "" {
 		return nil
 	}
+	placed, placedMembers, pending, placedPods := s.topologyGroupPlacement(task, group)
+	gangSize := topologyGangSize(task)
+	placedMembers += s.topologyFinishedMembers(task, group, gangSize, placedMembers, len(pending))
 	return &topologyPlan{
-		view:    view,
-		group:   group,
-		placed:  s.topologyGroupPlacement(task, group),
-		mode:    mode,
-		highest: highest,
+		view:          view,
+		group:         group,
+		placed:        placed,
+		mode:          mode,
+		highest:       highest,
+		gangSize:      gangSize,
+		placedMembers: placedMembers,
+		pending:       pending,
+		placedPods:    placedPods,
 	}
 }
 
@@ -278,6 +461,7 @@ func (s *Scheduler) applyTopologyScore(plan *topologyPlan, task *corev1.Pod, nod
 			bonus = -bonus
 		}
 		nodeScore.Score += bonus
+		nodeScore.Breakdown.Topology += bonus
 		klog.V(4).InfoS("Topology score", "pod", klog.KObj(task), "node", nodeScore.NodeID,
 			"group", plan.group, "locality", locality, "bonus", bonus)
 	}

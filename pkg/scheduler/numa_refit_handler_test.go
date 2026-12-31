@@ -327,6 +327,7 @@ func stubRefitPatch(t *testing.T, fail error) (map[string]string, *int) {
 // TestRefitNumaAllocationPatchDeadlineReleasesFilter verifies that a patch timing out
 // on the API server releases the allocLock promptly and allows subsequent filtering.
 func TestRefitNumaAllocationPatchDeadlineReleasesFilter(t *testing.T) {
+	resetQuotaManager(t)
 	s, pod := refitFixture(t, 40000)
 	resourceNames := device.GetDevices()[nvidia.NvidiaGPUDevice].GetResourceNames()
 	s.quotaManager.AddUsage(pod, device.PodDevices{nvidia.NvidiaGPUDevice: {{{
@@ -415,6 +416,59 @@ func refitTestRequestFor(allowed ...string) device.NumaRefitRequest {
 	}
 }
 
+func refitNominatedHoldFixture(t *testing.T) *Scheduler {
+	t.Helper()
+	s, pod := refitFixture(t, 40000)
+	pod.Annotations[util.NumaAlignmentAnnotationKey] = string(util.NumaAlignmentStrict)
+	registerStubServerPod(pod)
+	stubRefitPatch(t, nil)
+
+	other := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "other-uid", Name: "other", Namespace: "default"}}
+	s.podManager.AddPod(other, refitNode, device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: "GPU-a", Type: nvidia.NvidiaGPUDevice, Usedmem: 15000, Usedcores: 10}}}})
+
+	priority := int32(100)
+	high := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: "high-uid", Name: "high", Namespace: "default"},
+		Spec:       corev1.PodSpec{Priority: &priority},
+		Status:     corev1.PodStatus{NominatedNodeName: refitNode},
+	}
+	factory := informers.NewSharedInformerFactoryWithOptions(fake.NewClientset(), time.Hour)
+	indexer := factory.Core().V1().Pods().Informer().GetIndexer()
+	assert.NilError(t, indexer.Add(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: callerPodName, Namespace: devicePluginNamespace, UID: callerPodUID},
+		Spec:       corev1.PodSpec{NodeName: refitNode},
+	}))
+	assert.NilError(t, indexer.Add(high))
+	s.podLister = factory.Core().V1().Pods().Lister()
+	held := device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: "GPU-b", Type: nvidia.NvidiaGPUDevice, Usedmem: 30000, Usedcores: 50}}}}
+	s.preemptionPlans = map[k8stypes.UID]*preemptionPlan{high.UID: {
+		pod: high, at: time.Now(), nodes: map[string]plannedDevices{refitNode: {devices: held}},
+	}}
+	return s
+}
+
+// TestRefitNumaAllocationKeepsNominatedHold verifies that a strict refit counts
+// devices planned for a nominated pod, like Filter does.
+func TestRefitNumaAllocationKeepsNominatedHold(t *testing.T) {
+	s := refitNominatedHoldFixture(t)
+	request := refitTestRequestFor("GPU-b")
+	request.Strict = true
+
+	response := s.RefitNumaAllocation(context.Background(), request, validRefitToken)
+	assert.Equal(t, response.Succeeded, false, "GPU-b holds 30000 of its 40000 MiB for high")
+}
+
+// TestRefitNumaAllocationBestEffortIgnoresNominatedHold verifies that a
+// best-effort refit keeps its existing behavior when devices are planned for a
+// nominated pod, even if the annotation became strict after the plugin read it.
+func TestRefitNumaAllocationBestEffortIgnoresNominatedHold(t *testing.T) {
+	s := refitNominatedHoldFixture(t)
+
+	response := s.RefitNumaAllocation(context.Background(), refitTestRequestFor("GPU-b"), validRefitToken)
+	assert.Equal(t, response.Succeeded, true)
+	assert.Equal(t, trackedUUID(t, s), "GPU-b")
+}
+
 func trackedUUID(t *testing.T, s *Scheduler) string {
 	t.Helper()
 	pi, ok := s.podManager.GetPod(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: refitPodUID}})
@@ -446,10 +500,12 @@ func TestRefitNumaAllocationMovesReservation(t *testing.T) {
 		assert.Equal(t, value, expected, "annotation %s", key)
 	}
 
-	// In-memory accounting moved with it, without arming the init shrink.
+	// In-memory accounting moved with it.
 	assert.Equal(t, trackedUUID(t, s), "GPU-b")
 	pi, _ := s.podManager.GetPod(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: refitPodUID}})
-	assert.Equal(t, pi.InitContainerResourceReleased, false)
+	raw, err := device.DecodePodDevices(device.SupportDevices, captured)
+	assert.NilError(t, err)
+	assert.DeepEqual(t, pi.RawDevices, raw)
 }
 
 func TestRefitNumaAllocationNoOpWhenAlreadyAllowed(t *testing.T) {
@@ -727,6 +783,7 @@ func TestRefitNumaAllocationValidation(t *testing.T) {
 // TestRefitNumaAllocationSeedsExistingAllocations verifies that refitting a second container
 // leaves the first container's consumed allocation intact.
 func TestRefitNumaAllocationSeedsExistingAllocations(t *testing.T) {
+	resetQuotaManager(t)
 	// Two GPU containers: container 0 already consumed its to-allocate
 	// entry, container 1 is pending. The refit of container 1 must keep
 	// container 0's entries intact, including the blank to-allocate slot.
@@ -795,6 +852,7 @@ func TestRefitNumaAllocationSeedsExistingAllocations(t *testing.T) {
 // post-Allocate annotations and updated ResourceVersion, ensuring optimistic concurrency
 // precondition matches without mutating the scheduler cache's pod metadata directly.
 func TestRefitNumaAllocationMultiContainerSequential(t *testing.T) {
+	resetQuotaManager(t)
 	nodes := newNodeManager()
 	nodes.addNode(refitNode, &device.NodeInfo{
 		ID: refitNode, Node: &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: refitNode}},
@@ -959,6 +1017,7 @@ func TestPatchPodAnnotationsRealClient(t *testing.T) {
 // TestRefitNumaAllocationCompetingRefits verifies that when two pods compete for a single
 // remaining GPU slot on a NUMA node, the second refit is rejected for insufficient capacity.
 func TestRefitNumaAllocationCompetingRefits(t *testing.T) {
+	resetQuotaManager(t)
 	// GPU-b only has room for one of the two reservations: after the first
 	// refit moves onto it, the second must be refused on capacity.
 	nodes := newNodeManager()
@@ -1035,6 +1094,7 @@ func TestRefitNumaAllocationContainerNameMismatch(t *testing.T) {
 // TestRefitNumaAllocationRejectsMigDevice verifies that refits onto MIG devices
 // are rejected as unsupported.
 func TestRefitNumaAllocationRejectsMigDevice(t *testing.T) {
+	resetQuotaManager(t)
 	nodes := newNodeManager()
 	nodes.addNode(refitNode, &device.NodeInfo{
 		ID: refitNode, Node: &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: refitNode}},
@@ -1071,6 +1131,7 @@ func TestRefitNumaAllocationRejectsMigDevice(t *testing.T) {
 // TestRefitNumaAllocationHeterogeneousReservation verifies that a container with multiple
 // differing device reservations cannot be refit.
 func TestRefitNumaAllocationHeterogeneousReservation(t *testing.T) {
+	resetQuotaManager(t)
 	// Two devices in one container with differing reserved amounts (possible
 	// with percentage requests on mixed GPUs) cannot be re-fit faithfully.
 	nodes := newNodeManager()
@@ -1110,68 +1171,6 @@ func TestRefitNumaAllocationHeterogeneousReservation(t *testing.T) {
 	assert.Equal(t, response.Succeeded, false)
 	assert.Assert(t, strings.Contains(response.FailureReason, "heterogeneous"), "reason: %s", response.FailureReason)
 	assert.Equal(t, *calls, 0)
-}
-
-// TestRefitNumaAllocationKeepsShrunkAccounting verifies that a later refit
-// cannot restore a completed init container's peak reservation.
-func TestRefitNumaAllocationKeepsShrunkAccounting(t *testing.T) {
-	// A pod whose init-container usage was already released must not have its
-	// reservation re-inflated back to the init peak by a later refit.
-	nodes := newNodeManager()
-	nodes.addNode(refitNode, &device.NodeInfo{
-		ID: refitNode, Node: &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: refitNode}},
-		Devices: map[string][]device.DeviceInfo{nvidia.NvidiaGPUDevice: {
-			{ID: "GPU-a", Count: 10, Devmem: 40000, Devcore: 100, Numa: 1, Type: nvidia.NvidiaGPUDevice, Health: true},
-			{ID: "GPU-b", Count: 10, Devmem: 40000, Devcore: 100, Numa: 0, Type: nvidia.NvidiaGPUDevice, Health: true},
-		}},
-	})
-	initDevices := device.ContainerDevices{{UUID: "GPU-a", Type: nvidia.NvidiaGPUDevice, Usedmem: 30000, Usedcores: 60}}
-	appDevices := device.ContainerDevices{{UUID: "GPU-a", Type: nvidia.NvidiaGPUDevice, Usedmem: 20000, Usedcores: 30}}
-	reserved := device.PodSingleDevice{initDevices, appDevices}
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			UID: refitPodUID, Name: refitPodName, Namespace: "default",
-			Annotations: map[string]string{
-				device.InRequestDevices[nvidia.NvidiaGPUDevice]: device.EncodePodSingleDevice(reserved),
-				device.SupportDevices[nvidia.NvidiaGPUDevice]:   device.EncodePodSingleDevice(reserved),
-			},
-		},
-		Spec: corev1.PodSpec{
-			InitContainers: []corev1.Container{{Name: "init"}},
-			Containers:     []corev1.Container{{Name: "main"}},
-		},
-	}
-	pods := device.NewPodManager()
-	pods.AddPod(pod, refitNode, device.PodDevices{nvidia.NvidiaGPUDevice: reserved})
-	// Simulate the informer's post-init shrink, which arms the released flag.
-	steady := device.SteadyStateDeviceUsage(pod, device.PodDevices{nvidia.NvidiaGPUDevice: reserved})
-	pods.UpdatePodDevice(pod, steady)
-
-	s := &Scheduler{nodeManager: nodes, podManager: pods, quotaManager: device.NewQuotaManager()}
-	s.quotaManager.Quotas = map[string]*device.DeviceQuota{}
-	setupRefitAuth(t, s)
-	registerStubServerPod(pod)
-	stubRefitPatch(t, nil)
-
-	request := refitTestRequestFor("GPU-b")
-	request.ContainerIndex = 1
-	request.ContainerName = "main"
-	response := s.RefitNumaAllocation(context.Background(), request, validRefitToken)
-	assert.Equal(t, response.Succeeded, true, "refit failed: %s", response.FailureReason)
-
-	pi, ok := s.podManager.GetPod(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: refitPodUID}})
-	assert.Equal(t, ok, true)
-	assert.Equal(t, pi.InitContainerResourceReleased, true)
-	// Steady state is app-only: the refitted GPU-b at the app amount, with no
-	// re-inflated init-container reservation on GPU-a.
-	total := int64(0)
-	for _, containerDevices := range pi.Devices[nvidia.NvidiaGPUDevice] {
-		for _, d := range containerDevices {
-			total += d.Usedmem
-			assert.Equal(t, d.UUID, "GPU-b", "unexpected device %s after refit", d.UUID)
-		}
-	}
-	assert.Equal(t, total, int64(20000))
 }
 
 func TestRefitNumaAllocationCallerAuthentication(t *testing.T) {
@@ -1349,167 +1348,17 @@ hami_scheduler_allocations_total{device_type="NVIDIA",failure_reason="none",phas
 
 			s.RefitNumaAllocation(context.Background(), request, token)
 
-			assert.NilError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(test.want),
+			assert.NilError(t, promtestutil.CollectAndCompare(s.GetAllocationMetrics(), strings.NewReader(withInitialAllocationFailures(test.want)),
 				"hami_scheduler_allocations_total", "hami_scheduler_allocation_failures_total"))
 		})
 	}
-}
-
-// TestEffectivePodDeviceUsageHonorsInitRelease verifies that quota validation
-// and committed accounting select the same phase-aware usage shape.
-func TestEffectivePodDeviceUsageHonorsInitRelease(t *testing.T) {
-	pod := &corev1.Pod{Spec: corev1.PodSpec{
-		InitContainers: []corev1.Container{{Name: "init"}},
-		Containers:     []corev1.Container{{Name: "main"}},
-	}}
-	raw := device.PodDevices{nvidia.NvidiaGPUDevice: {
-		{{UUID: "GPU-a", Type: nvidia.NvidiaGPUDevice, Usedmem: 30000, Usedcores: 60}},
-		{{UUID: "GPU-a", Type: nvidia.NvidiaGPUDevice, Usedmem: 20000, Usedcores: 30}},
-	}}
-
-	beforeRelease := effectivePodDeviceUsage(pod, raw, false)[nvidia.NvidiaGPUDevice][0][0]
-	afterRelease := effectivePodDeviceUsage(pod, raw, true)[nvidia.NvidiaGPUDevice][0][0]
-
-	assert.Equal(t, beforeRelease.Usedmem, int64(30000))
-	assert.Equal(t, beforeRelease.Usedcores, int64(60))
-	assert.Equal(t, afterRelease.Usedmem, int64(20000))
-	assert.Equal(t, afterRelease.Usedcores, int64(30))
-}
-
-// TestRefitNumaAllocationSerializesInitRelease verifies that the informer
-// cannot replace quota and reservations while a refit uses its earlier snapshot.
-func TestRefitNumaAllocationSerializesInitRelease(t *testing.T) {
-	testRefitNumaAllocationSerializesInitRelease(t, false)
-}
-
-// TestRefitNumaAllocationSerializesInitReleaseOnAdd verifies serialization of init
-// release when an informer re-adds an existing running pod.
-func TestRefitNumaAllocationSerializesInitReleaseOnAdd(t *testing.T) {
-	testRefitNumaAllocationSerializesInitRelease(t, true)
-}
-
-// testRefitNumaAllocationSerializesInitRelease tests that concurrent init container release
-// and refits correctly synchronize quota and device states.
-func testRefitNumaAllocationSerializesInitRelease(t *testing.T, replay bool) {
-	t.Helper()
-	nodes := newNodeManager()
-	nodes.addNode(refitNode, &device.NodeInfo{
-		ID: refitNode, Node: &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: refitNode}},
-		Devices: map[string][]device.DeviceInfo{nvidia.NvidiaGPUDevice: {
-			{ID: "GPU-a", Count: 10, Devmem: 40000, Devcore: 100, Numa: 1, Type: nvidia.NvidiaGPUDevice, Health: true},
-			{ID: "GPU-b", Count: 10, Devmem: 40000, Devcore: 100, Numa: 0, Type: nvidia.NvidiaGPUDevice, Health: true},
-		}},
-	})
-
-	raw := device.PodDevices{nvidia.NvidiaGPUDevice: {
-		{{UUID: "GPU-a", Type: nvidia.NvidiaGPUDevice, Usedmem: 30000, Usedcores: 60}},
-		{{UUID: "GPU-a", Type: nvidia.NvidiaGPUDevice, Usedmem: 20000, Usedcores: 30}},
-	}}
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			UID: refitPodUID, Name: refitPodName, Namespace: "default",
-			Annotations: map[string]string{
-				util.AssignedNodeAnnotations:                    refitNode,
-				device.InRequestDevices[nvidia.NvidiaGPUDevice]: device.EncodePodSingleDevice(raw[nvidia.NvidiaGPUDevice]),
-				device.SupportDevices[nvidia.NvidiaGPUDevice]:   device.EncodePodSingleDevice(raw[nvidia.NvidiaGPUDevice]),
-			},
-		},
-		Spec: corev1.PodSpec{
-			InitContainers: []corev1.Container{{Name: "init"}},
-			Containers:     []corev1.Container{{Name: "main"}},
-		},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning},
-	}
-	collapsed := device.CollapseInitContainerUsage(pod, raw)
-	pods := device.NewPodManager()
-	pods.AddPod(pod, refitNode, collapsed)
-	s := &Scheduler{nodeManager: nodes, podManager: pods, quotaManager: device.NewQuotaManager()}
-	oldQuotas := s.quotaManager.Quotas
-	s.quotaManager.Quotas = map[string]*device.DeviceQuota{}
-	t.Cleanup(func() { s.quotaManager.Quotas = oldQuotas })
-	s.quotaManager.AddUsage(pod, collapsed)
-	setupRefitAuth(t, s)
-	registerStubServerPod(pod)
-
-	patchStarted := make(chan struct{})
-	releasePatch := make(chan struct{})
-	previousPatch := patchPodAnnotations
-	patchPodAnnotations = func(_ context.Context, _ *corev1.Pod, _ map[string]string) error {
-		close(patchStarted)
-		<-releasePatch
-		return errors.New("conflict")
-	}
-	t.Cleanup(func() { patchPodAnnotations = previousPatch })
-
-	request := refitTestRequestFor("GPU-b")
-	request.ContainerIndex = 1
-	request.ContainerName = "main"
-	refitDone := make(chan device.NumaRefitResponse, 1)
-	go func() { refitDone <- s.RefitNumaAllocation(context.Background(), request, validRefitToken) }()
-	select {
-	case <-patchStarted:
-	case <-time.After(time.Second):
-		t.Fatal("refit did not reach the annotation patch")
-	}
-
-	updatedPod := pod.DeepCopy()
-	updatedPod.Status.InitContainerStatuses = []corev1.ContainerStatus{{
-		Name: "init",
-		State: corev1.ContainerState{
-			Terminated: &corev1.ContainerStateTerminated{ExitCode: 0},
-		},
-	}}
-	updateStarted := make(chan struct{})
-	updateDone := make(chan struct{})
-	go func() {
-		close(updateStarted)
-		if replay {
-			s.onAddPod(updatedPod)
-		} else {
-			s.onUpdatePod(pod, updatedPod)
-		}
-		close(updateDone)
-	}()
-	<-updateStarted
-
-	updateInterleaved := false
-	select {
-	case <-updateDone:
-		updateInterleaved = true
-	case <-time.After(100 * time.Millisecond):
-	}
-	close(releasePatch)
-
-	var response device.NumaRefitResponse
-	select {
-	case response = <-refitDone:
-	case <-time.After(time.Second):
-		t.Fatal("refit did not finish after the patch was released")
-	}
-	select {
-	case <-updateDone:
-	case <-time.After(time.Second):
-		t.Fatal("pod update did not finish after the refit released allocLock")
-	}
-
-	assert.Equal(t, updateInterleaved, false, "init-release accounting changed while the refit held allocLock")
-	assert.Equal(t, response.Succeeded, false)
-	assert.Assert(t, strings.Contains(response.FailureReason, "conflict"), "reason: %s", response.FailureReason)
-	pi, ok := s.podManager.GetPod(pod)
-	assert.Equal(t, ok, true)
-	assert.Equal(t, pi.InitContainerResourceReleased, true)
-	steady := pi.Devices[nvidia.NvidiaGPUDevice][0][0]
-	assert.Equal(t, steady.UUID, "GPU-a")
-	assert.Equal(t, steady.Usedmem, int64(20000))
-	resourceNames := device.GetDevices()[nvidia.NvidiaGPUDevice].GetResourceNames()
-	dq := s.quotaManager.GetResourceQuota()[pod.Namespace]
-	assert.Equal(t, (*dq)[resourceNames.ResourceMemoryName].Used, int64(20000))
 }
 
 // TestRefitNumaAllocationSerializesPodRemoval verifies that a pod removed while its
 // refit holds allocLock leaves the namespace quota exactly once, after the refit has
 // added the pod's usage back (#3027).
 func TestRefitNumaAllocationSerializesPodRemoval(t *testing.T) {
+	resetQuotaManager(t)
 	for _, event := range []string{"delete", "terminated add", "terminated update", "bind cleanup"} {
 		t.Run(event, func(t *testing.T) {
 			s, pod := refitFixture(t, 40000)
@@ -1665,6 +1514,7 @@ func initRefitFixture(t *testing.T, gpumemLimit int64) (*Scheduler, *corev1.Pod,
 // the init container, undercounted to 10000, admitted the refit, and recorded
 // 15000 against the 12000 limit.
 func TestRefitNumaAllocationInitContainerRefitRejectedOverQuota(t *testing.T) {
+	resetQuotaManager(t)
 	s, _, memoryResource := initRefitFixture(t, 12000)
 	_, calls := stubRefitPatch(t, nil)
 
@@ -1672,7 +1522,7 @@ func TestRefitNumaAllocationInitContainerRefitRejectedOverQuota(t *testing.T) {
 	response := s.RefitNumaAllocation(context.Background(), refitTestRequestFor("GPU-b"), validRefitToken)
 
 	assert.Equal(t, response.Succeeded, false)
-	assert.Assert(t, strings.Contains(response.FailureReason, "quota"), "reason: %s", response.FailureReason)
+	assert.Assert(t, strings.Contains(strings.ToLower(response.FailureReason), "quota"), "reason: %s", response.FailureReason)
 	// A failed quota check changes neither the annotations (no patch)...
 	assert.Equal(t, *calls, 0)
 	// ...nor the in-memory reservation...
@@ -1688,6 +1538,7 @@ func TestRefitNumaAllocationInitContainerRefitRejectedOverQuota(t *testing.T) {
 // the two app containers (10000) and GPU-b carries the refitted init container
 // (5000) - proving the added quota gate matches the usage AddUsage records.
 func TestRefitNumaAllocationInitContainerRefitRecordsCollapsedUsage(t *testing.T) {
+	resetQuotaManager(t)
 	s, _, memoryResource := initRefitFixture(t, 20000)
 	captured, calls := stubRefitPatch(t, nil)
 
@@ -1838,6 +1689,10 @@ func TestOnUpdatePodFollowsLaterRefitByAnotherReplica(t *testing.T) {
 	s.onUpdatePod(assigned, movedAgain)
 	assert.Equal(t, trackedUUID(t, s), "GPU-c")
 	assert.Equal(t, len(s.refitWrites), 0)
+	pi, _ := s.podManager.GetPod(pod)
+	raw, err := device.DecodePodDevices(device.SupportDevices, movedAgain.Annotations)
+	assert.NilError(t, err)
+	assert.DeepEqual(t, pi.RawDevices, raw)
 }
 
 // TestOnUpdatePodEndsWaitWithoutRewrite checks that any update showing the
@@ -1903,43 +1758,11 @@ func TestOnUpdatePodPendingRefitDecodeFailureNotRepeated(t *testing.T) {
 	assert.Equal(t, len(s.refitWrites), 1)
 }
 
-// TestOnUpdatePodOlderUpdateSkipsInitRelease checks that an update older
-// than the refit does not run the init release.
-func TestOnUpdatePodOlderUpdateSkipsInitRelease(t *testing.T) {
-	s, pod, _ := initRefitFixture(t, 20000)
-	patch, _ := stubRefitPatch(t, nil)
-	request := refitTestRequestFor("GPU-b")
-	request.ContainerIndex = 1
-	request.ContainerName = "app-0"
-	response := s.RefitNumaAllocation(context.Background(), request, validRefitToken)
-	assert.Equal(t, response.Succeeded, true, "refit failed: %s", response.FailureReason)
-	afterRefit := map[string]int64{"GPU-a": 5000, "GPU-b": 5000}
-	assert.DeepEqual(t, nodeUsedmem(t, s), afterRefit)
-
-	initDone := func(p *corev1.Pod) *corev1.Pod {
-		done := p.DeepCopy()
-		done.Status.InitContainerStatuses = []corev1.ContainerStatus{{
-			Name: "init-0", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0}},
-		}}
-		return done
-	}
-	assigned, refitted := informerUpdates(pod, patch)
-
-	s.onUpdatePod(assigned, initDone(assigned))
-	pi, _ := s.podManager.GetPod(pod)
-	assert.Equal(t, pi.InitContainerResourceReleased, false)
-	assert.DeepEqual(t, nodeUsedmem(t, s), afterRefit)
-
-	s.onUpdatePod(initDone(assigned), initDone(refitted))
-	pi, _ = s.podManager.GetPod(pod)
-	assert.Equal(t, pi.InitContainerResourceReleased, true)
-	assert.DeepEqual(t, nodeUsedmem(t, s), afterRefit)
-}
-
 // TestOnUpdatePodFollowsInitContainerRefitQuota checks the quota on a
 // standby replica: moving the init container off GPU-a raises usage from
 // 10000 to 15000.
 func TestOnUpdatePodFollowsInitContainerRefitQuota(t *testing.T) {
+	resetQuotaManager(t)
 	leader, pod, memoryResource := initRefitFixture(t, 20000)
 	patch, _ := stubRefitPatch(t, nil)
 	response := leader.RefitNumaAllocation(context.Background(), refitTestRequestFor("GPU-b"), validRefitToken)
@@ -2083,9 +1906,9 @@ func TestRefitWritePredates(t *testing.T) {
 }
 
 // legacyRefitFixture tracks a pod whose annotation predates init container
-// slots: one completed init and two apps reserving 5000 MiB each, on GPU-b and
-// GPU-a. The cache holds the steady state rebuilt from the annotation, as the
-// informer paths build it.
+// slots: one init and two apps reserving 5000 MiB each, on GPU-b and
+// GPU-a. The cache holds the collapsed usage rebuilt from the annotation, as
+// the informer paths build it.
 func legacyRefitFixture(t *testing.T, gpuBDevmem int64) (*Scheduler, *corev1.Pod) {
 	t.Helper()
 	reserved := device.PodSingleDevice{
@@ -2097,7 +1920,7 @@ func legacyRefitFixture(t *testing.T, gpuBDevmem int64) (*Scheduler, *corev1.Pod
 	raw, err := device.DecodePodDevices(device.SupportDevices, pod.Annotations)
 	assert.NilError(t, err)
 	device.AlignLegacyInitSlots(pod, raw)
-	_, ok := s.podManager.UpdatePodDevice(pod, device.SteadyStateDeviceUsage(pod, raw))
+	_, ok := s.podManager.ReplacePodDevices(pod, device.CollapseInitContainerUsage(pod, raw), raw)
 	assert.Equal(t, ok, true)
 	assert.DeepEqual(t, nodeUsedmem(t, s), map[string]int64{"GPU-a": 5000, "GPU-b": 5000})
 	return s, pod
@@ -2114,8 +1937,8 @@ func legacyRefitRequest() device.NumaRefitRequest {
 }
 
 // A refit of a pod whose annotation predates init container slots keeps the
-// app reservations after the init release, and a stale update still finds the
-// refit by the position it recorded.
+// app reservations, and a stale update still finds the refit by the position
+// it recorded.
 func TestRefitNumaAllocationLegacyInitLayout(t *testing.T) {
 	s, pod := legacyRefitFixture(t, 40000)
 	patch, _ := stubRefitPatch(t, nil)
@@ -2144,4 +1967,133 @@ func TestRefitNumaAllocationLegacyInitLayoutCapacity(t *testing.T) {
 	assert.Assert(t, strings.Contains(response.FailureReason, "no allowed device fits"), response.FailureReason)
 	assert.Equal(t, *calls, 0)
 	assert.DeepEqual(t, nodeUsedmem(t, s), map[string]int64{"GPU-a": 5000, "GPU-b": 5000})
+}
+
+func positionalQuotaRefitFixture(t *testing.T, initContainers, appContainers []corev1.Container, raw device.PodSingleDevice, gpumemLimit int64) (*Scheduler, string) {
+	t.Helper()
+	resetQuotaManager(t)
+	nodes := newNodeManager()
+	nodes.addNode(refitNode, &device.NodeInfo{
+		ID: refitNode, Node: &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: refitNode}},
+		Devices: map[string][]device.DeviceInfo{nvidia.NvidiaGPUDevice: {
+			{ID: "GPU-a", Count: 10, Devmem: 40000, Devcore: 100, Numa: 1, Type: nvidia.NvidiaGPUDevice, Health: true},
+			{ID: "GPU-b", Count: 10, Devmem: 40000, Devcore: 100, Numa: 0, Type: nvidia.NvidiaGPUDevice, Health: true},
+			{ID: "GPU-c", Count: 10, Devmem: 40000, Devcore: 100, Numa: 0, Type: nvidia.NvidiaGPUDevice, Health: true},
+		}},
+	})
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			UID: refitPodUID, Name: refitPodName, Namespace: "default",
+			Annotations: map[string]string{
+				device.InRequestDevices[nvidia.NvidiaGPUDevice]: device.EncodePodSingleDevice(raw),
+				device.SupportDevices[nvidia.NvidiaGPUDevice]:   device.EncodePodSingleDevice(raw),
+			},
+		},
+		Spec: corev1.PodSpec{
+			InitContainers: initContainers,
+			Containers:     appContainers,
+		},
+	}
+	collapsed := device.CollapseInitContainerUsage(pod, device.PodDevices{nvidia.NvidiaGPUDevice: raw})
+	pods := device.NewPodManager()
+	pods.AddPod(pod, refitNode, collapsed)
+	s := &Scheduler{nodeManager: nodes, podManager: pods, quotaManager: device.NewQuotaManager()}
+	resourceNames := device.GetDevices()[nvidia.NvidiaGPUDevice].GetResourceNames()
+	s.quotaManager.AddQuota(&corev1.ResourceQuota{
+		ObjectMeta: metav1.ObjectMeta{Name: "gpu-quota", Namespace: pod.Namespace},
+		Spec: corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{
+			corev1.ResourceName("limits." + resourceNames.ResourceMemoryName): *resource.NewQuantity(gpumemLimit, resource.DecimalSI),
+		}},
+	})
+	s.quotaManager.AddUsage(pod, collapsed)
+	setupRefitAuth(t, s)
+	registerStubServerPod(pod)
+	return s, resourceNames.ResourceMemoryName
+}
+
+// TestRefitNumaAllocationInitContainerRefitNotFalselyRejectedUnderQuota checks
+// that refitting an init container onto a GPU already held by an app container
+// evaluates quota at the init container's real position rather than appending
+// it as an app container.
+func TestRefitNumaAllocationInitContainerRefitNotFalselyRejectedUnderQuota(t *testing.T) {
+	// init-0 (4000 on GPU-a), app-0 (4000 on GPU-a), app-1 (4000 on GPU-b):
+	// effective total is 8000 (GPU-a: 4000, GPU-b: 4000). Moving init-0 onto
+	// GPU-b keeps effective total at 8000 (GPU-a: 4000, GPU-b: max(4000,4000)).
+	raw := device.PodSingleDevice{
+		{{UUID: "GPU-a", Type: nvidia.NvidiaGPUDevice, Usedmem: 4000, Usedcores: 10}},
+		{{UUID: "GPU-a", Type: nvidia.NvidiaGPUDevice, Usedmem: 4000, Usedcores: 10}},
+		{{UUID: "GPU-b", Type: nvidia.NvidiaGPUDevice, Usedmem: 4000, Usedcores: 10}},
+	}
+	s, memRes := positionalQuotaRefitFixture(t,
+		[]corev1.Container{{Name: "init-0"}},
+		[]corev1.Container{{Name: "app-0"}, {Name: "app-1"}},
+		raw, 8000)
+	captured, calls := stubRefitPatch(t, nil)
+
+	response := s.RefitNumaAllocation(context.Background(), refitTestRequestFor("GPU-b"), validRefitToken)
+	assert.Equal(t, response.Succeeded, true, "refit failed: %s", response.FailureReason)
+	assert.Equal(t, *calls, 1)
+	entries := strings.Split(captured[device.SupportDevices[nvidia.NvidiaGPUDevice]], device.OnePodMultiContainerSplitSymbol)
+	assert.Assert(t, strings.HasPrefix(entries[0], "GPU-b,"), entries[0])
+	dq := s.quotaManager.GetResourceQuota()["default"]
+	assert.Equal(t, (*dq)[memRes].Used, int64(8000))
+}
+
+// TestRefitNumaAllocationSidecarRefitPreservesContainerSlots checks that
+// refitting a native sidecar at index 0 does not shift a regular init container
+// at index 1 into the sidecar slot during Fit's quota check.
+func TestRefitNumaAllocationSidecarRefitPreservesContainerSlots(t *testing.T) {
+	always := corev1.ContainerRestartPolicyAlways
+	// sidecar (4000 on GPU-a), init-1 (4000 on GPU-b), app-0 (4000 on GPU-b):
+	// effective total is 8000. Moving sidecar to GPU-c keeps total at 8000.
+	raw := device.PodSingleDevice{
+		{{UUID: "GPU-a", Type: nvidia.NvidiaGPUDevice, Usedmem: 4000, Usedcores: 10}},
+		{{UUID: "GPU-b", Type: nvidia.NvidiaGPUDevice, Usedmem: 4000, Usedcores: 10}},
+		{{UUID: "GPU-b", Type: nvidia.NvidiaGPUDevice, Usedmem: 4000, Usedcores: 10}},
+	}
+	s, memRes := positionalQuotaRefitFixture(t,
+		[]corev1.Container{{Name: "sidecar", RestartPolicy: &always}, {Name: "init-1"}},
+		[]corev1.Container{{Name: "app-0"}},
+		raw, 8000)
+	captured, calls := stubRefitPatch(t, nil)
+
+	response := s.RefitNumaAllocation(context.Background(), refitTestRequestFor("GPU-c"), validRefitToken)
+	assert.Equal(t, response.Succeeded, true, "refit failed: %s", response.FailureReason)
+	assert.Equal(t, *calls, 1)
+	entries := strings.Split(captured[device.SupportDevices[nvidia.NvidiaGPUDevice]], device.OnePodMultiContainerSplitSymbol)
+	assert.Assert(t, strings.HasPrefix(entries[0], "GPU-c,"), entries[0])
+	dq := s.quotaManager.GetResourceQuota()["default"]
+	assert.Equal(t, (*dq)[memRes].Used, int64(8000))
+}
+
+// TestRefitNumaAllocationSkipsOverQuotaCandidateForInQuotaCard checks that when
+// AllowedDeviceUUIDs contains both an empty GPU that would raise effective
+// quota above the limit and an app-occupied GPU that stays within quota, Fit
+// rejects the over-quota card at the container's real position and picks the
+// in-quota card instead of failing the refit at the post-fit check.
+func TestRefitNumaAllocationSkipsOverQuotaCandidateForInQuotaCard(t *testing.T) {
+	// init-0 (5000 on GPU-a), app-0 + app-1 (5000 each on GPU-a), app-2 (5000 on GPU-b):
+	// effective total is 15000 (GPU-a: 10000, GPU-b: 5000). Under a 15000 quota,
+	// moving init-0 onto empty GPU-c (scored first by Fit's reverse scan) would
+	// total 20000 (over quota), while moving init-0 onto GPU-b stays at 15000
+	// (max(init-0, app-2) on GPU-b).
+	raw := device.PodSingleDevice{
+		{{UUID: "GPU-a", Type: nvidia.NvidiaGPUDevice, Usedmem: 5000, Usedcores: 10}},
+		{{UUID: "GPU-a", Type: nvidia.NvidiaGPUDevice, Usedmem: 5000, Usedcores: 10}},
+		{{UUID: "GPU-a", Type: nvidia.NvidiaGPUDevice, Usedmem: 5000, Usedcores: 10}},
+		{{UUID: "GPU-b", Type: nvidia.NvidiaGPUDevice, Usedmem: 5000, Usedcores: 10}},
+	}
+	s, memRes := positionalQuotaRefitFixture(t,
+		[]corev1.Container{{Name: "init-0"}},
+		[]corev1.Container{{Name: "app-0"}, {Name: "app-1"}, {Name: "app-2"}},
+		raw, 15000)
+	captured, calls := stubRefitPatch(t, nil)
+
+	response := s.RefitNumaAllocation(context.Background(), refitTestRequestFor("GPU-b", "GPU-c"), validRefitToken)
+	assert.Equal(t, response.Succeeded, true, "refit failed: %s", response.FailureReason)
+	assert.Equal(t, *calls, 1)
+	entries := strings.Split(captured[device.SupportDevices[nvidia.NvidiaGPUDevice]], device.OnePodMultiContainerSplitSymbol)
+	assert.Assert(t, strings.HasPrefix(entries[0], "GPU-b,"), entries[0])
+	dq := s.quotaManager.GetResourceQuota()["default"]
+	assert.Equal(t, (*dq)[memRes].Used, int64(15000))
 }

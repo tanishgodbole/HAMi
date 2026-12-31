@@ -17,9 +17,11 @@ limitations under the License.
 package scheduler
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -38,6 +40,7 @@ import (
 	listerscorev1 "k8s.io/client-go/listers/core/v1"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/tools/record"
 	extenderv1 "k8s.io/kube-scheduler/extender/v1"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
@@ -46,11 +49,17 @@ import (
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/config"
 	"github.com/Project-HAMi/HAMi/pkg/scheduler/policy"
 	"github.com/Project-HAMi/HAMi/pkg/util"
+	"github.com/Project-HAMi/HAMi/pkg/util/client"
 )
+
+// singleNodeReason is the reason a filter that rejects one whole node writes.
+func singleNodeReason(reason string) string {
+	return common.GenReason(map[string]int{reason: 1}, 1)
+}
 
 func resetSuperpodTestDevices(t *testing.T) {
 	t.Helper()
-	err := config.InitDevicesWithConfig(&config.Config{
+	err := initTestDevices(t, &config.Config{
 		NvidiaConfig: nvidia.NvidiaConfig{
 			ResourceCountName:            "hami.io/gpu",
 			ResourceMemoryName:           "hami.io/gpumem",
@@ -485,6 +494,19 @@ func TestCountFittingPods(t *testing.T) {
 		assert.Equal(t, int64(0), node.Devices.DeviceLists[0].Device.Used)
 	})
 
+	t.Run("unhealthy devices do not contribute superpod capacity", func(t *testing.T) {
+		node := makeNodeUsageWithPhysicalCount("n1", map[string]string{util.SuperPodIDLabel: "sp-1"}, 2, 10, 0)
+		node.Devices.DeviceLists[1].Device.Health = false
+		pod := makeGPUPod("pod", "default", "task-1", 1)
+		capacity := count(t, node, pod)
+		nodes := map[string]*NodeUsage{"n1": node}
+		failed := map[string]string{}
+		ctx := &superpodContext{totalPods: 4, superpodCapacities: map[string]int64{"sp-1": capacity}}
+		(&Scheduler{}).rejectNodesBySuperpod(ctx, pod, &nodes, failed)
+		assert.Equal(t, capacity, int64(3))
+		assert.Equal(t, singleNodeReason(common.SuperpodInsufficientCapacity), failed["n1"])
+	})
+
 	t.Run("rejects aggregate shares that cannot satisfy one complete pod", func(t *testing.T) {
 		node := makeNodeUsageWithPhysicalCount("n1", nil, 1, 10, 0)
 		pod := makeGPUPod("pod", "default", "task-1", 2)
@@ -535,6 +557,27 @@ func TestCountFittingPods(t *testing.T) {
 		assert.Equal(t, int64(3), count(t, node, pod))
 	})
 
+	t.Run("percentage memory fits at the same MB boundary as NVIDIA Fit", func(t *testing.T) {
+		node := makeNodeUsageWithPhysicalCount("n1", nil, 1, 10, 1)
+		gpu := node.Devices.DeviceLists[0].Device
+		gpu.Totalmem = 8192
+		gpu.Usedmem = 8192 - 2703 // 33% of 8192 MB is charged as 2703 MB.
+		pod := makeGPUPod("pod", "superpod-percent-rounding", "", 1)
+		limits := pod.Spec.Containers[0].Resources.Limits
+		delete(limits, "hami.io/gpumem")
+		limits["hami.io/gpumem-percentage"] = resource.MustParse("33")
+
+		requests, err := device.Resourcereqs(pod)
+		assert.NilError(t, err)
+		backend := device.GetDevices()[nvidia.NvidiaGPUDevice]
+		fit, _, reason := backend.Fit([]*device.DeviceUsage{gpu}, requests[0][nvidia.NvidiaGPUDevice], pod, node.NodeInfo, nil)
+		assert.Assert(t, fit, "%s", reason)
+		assert.Equal(t, int64(1), count(t, node, pod))
+
+		gpu.Usedmem++
+		assert.Equal(t, int64(0), count(t, node, pod))
+	})
+
 	t.Run("caps device capacity by host resource limit", func(t *testing.T) {
 		node := makeNodeUsageWithPhysicalCount("n1", nil, 1, 10, 0)
 		pod := makeGPUPod("pod", "default", "task-1", 1)
@@ -552,6 +595,264 @@ func TestCountFittingPods(t *testing.T) {
 
 		assert.Equal(t, int64(0), count(t, node, pod))
 	})
+
+	t.Run("cgroup time-slicing ignores gpucores when estimating capacity", func(t *testing.T) {
+		node := makeNodeUsageMultiDevices("n1", nil, []*device.DeviceUsage{
+			{
+				ID: "n1-gpu0", Type: nvidia.NvidiaGPUDevice, DeviceVendor: nvidia.NvidiaGPUDevice,
+				Count: 10, Totalmem: 8192, Totalcore: 100, Health: true, Mode: nvidia.CgroupMode,
+				CustomInfo: map[string]any{nvidia.CgroupComputeModeKey: nvidia.CgroupComputeTimeSlicing},
+			},
+		})
+		pod := makeGPUPod("pod", "default", "task-1", 1)
+		limits := pod.Spec.Containers[0].Resources.Limits
+		limits["hami.io/gpumem"] = resource.MustParse("1024")
+		limits["hami.io/gpucores"] = resource.MustParse("100")
+
+		assert.Equal(t, int64(8), count(t, node, pod))
+	})
+
+	t.Run("cgroup mps-v3 still counts gpucores when estimating capacity", func(t *testing.T) {
+		node := makeNodeUsageMultiDevices("n1", nil, []*device.DeviceUsage{
+			{
+				ID: "n1-gpu0", Type: nvidia.NvidiaGPUDevice, DeviceVendor: nvidia.NvidiaGPUDevice,
+				Count: 10, Totalmem: 8192, Totalcore: 100, Health: true, Mode: nvidia.CgroupMode,
+				CustomInfo: map[string]any{nvidia.CgroupComputeModeKey: nvidia.CgroupComputeMPSV3},
+			},
+		})
+		pod := makeGPUPod("pod", "default", "task-1", 1)
+		limits := pod.Spec.Containers[0].Resources.Limits
+		limits["hami.io/gpumem"] = resource.MustParse("1024")
+		limits["hami.io/gpucores"] = resource.MustParse("100")
+
+		assert.Equal(t, int64(1), count(t, node, pod))
+	})
+
+	t.Run("cgroup multi-GPU pods only count equal memory cards", func(t *testing.T) {
+		node := makeNodeUsageMultiDevices("n1", nil, []*device.DeviceUsage{
+			{ID: "n1-gpu0", Type: nvidia.NvidiaGPUDevice, DeviceVendor: nvidia.NvidiaGPUDevice, Count: 1, Totalmem: 24 * 1024, Totalcore: 100, Health: true, Mode: nvidia.CgroupMode},
+			{ID: "n1-gpu1", Type: nvidia.NvidiaGPUDevice, DeviceVendor: nvidia.NvidiaGPUDevice, Count: 1, Totalmem: 48 * 1024, Totalcore: 100, Health: true, Mode: nvidia.CgroupMode},
+		})
+		pod := makeGPUPod("pod", "default", "task-1", 2)
+		limits := pod.Spec.Containers[0].Resources.Limits
+		delete(limits, "hami.io/gpumem")
+		limits["hami.io/gpumem-percentage"] = resource.MustParse("50")
+
+		assert.Equal(t, int64(0), count(t, node, pod))
+
+		node.Devices.DeviceLists[1].Device.Totalmem = 24 * 1024
+		assert.Equal(t, int64(1), count(t, node, pod))
+	})
+}
+
+func TestFilterSuperpodEphemeralStorage(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	pod := makeGPUPod("worker", "default", "task", 1)
+	pod.Labels[util.TaskIDLabel] = "task"
+	pod.Labels[util.SuperpodTotalRequestLabel] = "2"
+	pod.Annotations = map[string]string{util.NodeSchedulerPolicyAnnotationKey: util.NodeSchedulerPolicySuperpod.String()}
+	node := makeNodeWithLabels("n1", map[string]string{util.SuperPodIDLabel: "sp"})
+	node.Status.Allocatable = corev1.ResourceList{"hami.io/gpu": resource.MustParse("20")}
+	resident := makeGPUPod("resident", "default", "", 1)
+	// The resident leaves 7Gi. Each worker peaks at 1Gi sidecar + 2Gi setup + 1Gi overhead.
+	storage := func(q string) corev1.ResourceList {
+		return corev1.ResourceList{corev1.ResourceEphemeralStorage: resource.MustParse(q)}
+	}
+	node.Status.Allocatable[corev1.ResourceEphemeralStorage] = resource.MustParse("10Gi")
+	resident.Spec.Containers[0].Resources.Requests = storage("3Gi")
+	pod.Spec.Containers[0].Resources.Requests = storage("1Gi")
+	pod.Spec.Overhead = storage("1Gi")
+	always := corev1.ContainerRestartPolicyAlways
+	pod.Spec.InitContainers = []corev1.Container{
+		{Name: "sidecar", Image: "busybox", RestartPolicy: &always, Resources: corev1.ResourceRequirements{Requests: storage("1Gi")}},
+		{Name: "setup", Image: "busybox", Resources: corev1.ResourceRequirements{Requests: storage("2Gi")}},
+	}
+
+	s := schedulerWithPods(t, pod, resident)
+	t.Cleanup(s.Stop)
+	previous := client.KubeClient
+	client.KubeClient = s.kubeClient
+	t.Cleanup(func() { client.KubeClient = previous })
+	s.superpodInformersSynced = true
+	s.nodeLister = newTestNodeLister(t, node)
+	s.addNode(node.Name, &device.NodeInfo{
+		ID: node.Name, Node: node,
+		Devices: map[string][]device.DeviceInfo{
+			nvidia.NvidiaGPUDevice: {makeGPUDeviceInfo("gpu0", 0, 10), makeGPUDeviceInfo("gpu1", 1, 10)},
+		},
+	})
+	names := []string{node.Name}
+	first, err := s.Filter(extenderv1.ExtenderArgs{Pod: resident, NodeNames: &names})
+	assert.NilError(t, err)
+	reservation, ok := s.podManager.GetPod(resident)
+	assert.Assert(t, ok, "resident was not reserved: %v", first.FailedNodes)
+	assert.Equal(t, reservation.NodeID, node.Name)
+
+	result, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &names})
+	assert.NilError(t, err)
+	assert.Equal(t, singleNodeReason(common.SuperpodInsufficientCapacity), result.FailedNodes[node.Name])
+	assert.Assert(t, result.NodeNames == nil || len(*result.NodeNames) == 0)
+	_, reserved := s.podManager.GetPod(pod)
+	assert.Assert(t, !reserved, "rejected worker retained a reservation")
+}
+
+func TestFilterSuperpodPodLimit(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	pod := makeGPUPod("worker", "default", "task", 1)
+	pod.Labels[util.TaskIDLabel] = "task"
+	pod.Labels[util.SuperpodTotalRequestLabel] = "2"
+	pod.Annotations = map[string]string{util.NodeSchedulerPolicyAnnotationKey: util.NodeSchedulerPolicySuperpod.String()}
+	node := makeNodeWithLabels("n1", map[string]string{util.SuperPodIDLabel: "sp"})
+	node.Status.Allocatable = corev1.ResourceList{"hami.io/gpu": resource.MustParse("20")}
+	resident := makeGPUPod("resident", "default", "", 1)
+	node.Status.Allocatable[corev1.ResourcePods] = resource.MustParse("2")
+
+	s := schedulerWithPods(t, pod, resident)
+	t.Cleanup(s.Stop)
+	previous := client.KubeClient
+	client.KubeClient = s.kubeClient
+	t.Cleanup(func() { client.KubeClient = previous })
+	s.superpodInformersSynced = true
+	s.nodeLister = newTestNodeLister(t, node)
+	s.addNode(node.Name, &device.NodeInfo{
+		ID: node.Name, Node: node,
+		Devices: map[string][]device.DeviceInfo{
+			nvidia.NvidiaGPUDevice: {makeGPUDeviceInfo("gpu0", 0, 10), makeGPUDeviceInfo("gpu1", 1, 10)},
+		},
+	})
+	names := []string{node.Name}
+	first, err := s.Filter(extenderv1.ExtenderArgs{Pod: resident, NodeNames: &names})
+	assert.NilError(t, err)
+	reservation, ok := s.podManager.GetPod(resident)
+	assert.Assert(t, ok, "resident was not reserved: %v", first.FailedNodes)
+	assert.Equal(t, reservation.NodeID, node.Name)
+
+	recorder := record.NewFakeRecorder(10)
+	s.eventRecorder = recorder
+	result, err := s.Filter(extenderv1.ExtenderArgs{Pod: pod, NodeNames: &names})
+	assert.NilError(t, err)
+	assert.Equal(t, singleNodeReason(common.SuperpodInsufficientCapacity), result.FailedNodes[node.Name])
+	assert.Assert(t, result.NodeNames == nil || len(*result.NodeNames) == 0)
+	_, reserved := s.podManager.GetPod(pod)
+	assert.Assert(t, !reserved, "rejected worker retained a reservation")
+	// The pod's event names the superpod reason and the node it rejected.
+	want := fmt.Sprintf("1 nodes %s(%s)", common.SuperpodInsufficientCapacity, node.Name)
+	found := false
+	for len(recorder.Events) > 0 {
+		found = strings.Contains(<-recorder.Events, want) || found
+	}
+	assert.Assert(t, found, "no FilteringFailed event with %q", want)
+}
+
+func TestSuperpodRetainsInitReservation(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	for _, tc := range []struct {
+		name, total string
+		wantFree    int64
+	}{
+		{"sole running replica", "1", 1},
+		{"pending sibling", "2", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			running := makeGPUPod("running", "default", "a", 1)
+			running.Labels[util.TaskIDLabel] = "a"
+			running.Labels[util.SuperpodTotalRequestLabel] = tc.total
+			running.Annotations = map[string]string{util.SuperpodAdmittedTotalAnnotation: tc.total}
+			running.Spec.InitContainers = running.Spec.Containers
+			running.Spec.Containers = []corev1.Container{{Name: "app", Image: "busybox"}}
+			pods := []*corev1.Pod{running}
+			if tc.total == "2" {
+				pending := running.DeepCopy()
+				pending.Name, pending.UID = "pending", "pending-uid"
+				pending.Status.Phase = corev1.PodPending
+				pods = append(pods, pending)
+			}
+			running.Spec.NodeName = "n"
+			running.Status.Phase = corev1.PodRunning
+			running.Status.InitContainerStatuses = []corev1.ContainerStatus{{
+				Name: "worker", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0}},
+			}}
+			s := schedulerWithPods(t, pods...)
+			t.Cleanup(s.Stop)
+			node := makeNodeWithLabels("n", map[string]string{util.SuperPodIDLabel: "sp"})
+			node.Status.Allocatable = corev1.ResourceList{corev1.ResourcePods: resource.MustParse("2"), "hami.io/gpu": resource.MustParse("10")}
+			s.nodeLister = newTestNodeLister(t, node)
+			s.addNode("n", &device.NodeInfo{ID: "n", Node: node, Devices: map[string][]device.DeviceInfo{
+				nvidia.NvidiaGPUDevice: {makeGPUDeviceInfo("gpu0", 0, 10)},
+			}})
+			raw := device.PodDevices{nvidia.NvidiaGPUDevice: {{{UUID: "gpu0", Usedmem: 1000, Usedcores: 30}}, nil}}
+			s.podManager.AddPod(running, "n", device.CollapseInitContainerUsage(running, raw))
+
+			incoming := makeGPUPod("incoming", "default", "b", 1)
+			incoming.Labels[util.TaskIDLabel] = "b"
+			spids := map[string]struct{}{"sp": {}}
+			capacity, err := s.collectSuperpodCapacities(spids, incoming)
+			assert.NilError(t, err)
+			assert.Equal(t, tc.wantFree, capacity["sp"])
+
+			// A zero capacity alone could hide an extra reservation after clamping.
+			_, overall, _, err := s.getNodesUsage(nil, nil)
+			assert.NilError(t, err)
+			reserved, err := s.collectAnchoredTaskReservations(spids, *overall, incoming)
+			assert.NilError(t, err)
+			assert.Equal(t, 1-tc.wantFree, reserved["sp"])
+		})
+	}
+}
+
+func TestFilterSuperpodSidecarShares(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	pod := makeGPUPod("worker", "default", "task", 1)
+	pod.Labels[util.TaskIDLabel] = "task"
+	pod.Labels[util.SuperpodTotalRequestLabel] = "4"
+	pod.Annotations = map[string]string{util.NodeSchedulerPolicyAnnotationKey: util.NodeSchedulerPolicySuperpod.String()}
+	node := makeNodeWithLabels("n1", map[string]string{util.SuperPodIDLabel: "sp"})
+	node.Status.Allocatable = corev1.ResourceList{"hami.io/gpu": resource.MustParse("20")}
+	always := corev1.ContainerRestartPolicyAlways
+	sidecar := *pod.Spec.Containers[0].DeepCopy()
+	sidecar.Name = "inference"
+	sidecar.RestartPolicy = &always
+	pod.Spec.InitContainers = []corev1.Container{sidecar}
+	replica := pod.DeepCopy()
+	replica.Name, replica.UID = "worker-2", "worker-2-uid"
+
+	s := schedulerWithPods(t, pod, replica)
+	t.Cleanup(s.Stop)
+	previous := client.KubeClient
+	client.KubeClient = s.kubeClient
+	t.Cleanup(func() { client.KubeClient = previous })
+	s.superpodInformersSynced = true
+	s.nodeLister = newTestNodeLister(t, node)
+	s.addNode(node.Name, &device.NodeInfo{
+		ID: node.Name, Node: node,
+		Devices: map[string][]device.DeviceInfo{
+			nvidia.NvidiaGPUDevice: {makeGPUDeviceInfo("gpu0", 0, 10), makeGPUDeviceInfo("gpu1", 1, 10)},
+		},
+	})
+	names := []string{node.Name}
+	for _, worker := range []*corev1.Pod{pod, replica} {
+		result, err := s.Filter(extenderv1.ExtenderArgs{Pod: worker, NodeNames: &names})
+		assert.NilError(t, err)
+		assert.Assert(t, result.NodeNames != nil, "worker rejected: %v", result.FailedNodes)
+		assert.DeepEqual(t, *result.NodeNames, names)
+		reservation, ok := s.podManager.GetPod(worker)
+		assert.Assert(t, ok, "missing reservation for %s", worker.Name)
+		assert.Equal(t, reservation.NodeID, node.Name)
+	}
+}
+
+func TestSuperpodSidecarOverlapsLaterInit(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	pod := makeGPUPod("worker", "default", "task", 1)
+	always := corev1.ContainerRestartPolicyAlways
+	sidecar := *pod.Spec.Containers[0].DeepCopy()
+	sidecar.Name = "inference"
+	sidecar.RestartPolicy = &always
+	pod.Spec.InitContainers = []corev1.Container{sidecar}
+	init := makeGPUPod("setup", "default", "task", 2).Spec.Containers[0]
+	init.Name = "setup"
+	pod.Spec.InitContainers = append(pod.Spec.InitContainers, init)
+	assertSingleSuperpodPodRequest(t, pod, 3)
 }
 
 func TestHostResourceFitLimits(t *testing.T) {
@@ -585,6 +886,170 @@ func TestHostResourceFitLimits(t *testing.T) {
 
 	assert.NilError(t, err)
 	assert.Equal(t, int64(3), limits["n1"])
+}
+
+// n1 lists the resource and n2 does not. The cached nodes list nothing yet.
+func TestHostResourceFitLimitsOtherResources(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	for _, tc := range []struct {
+		name     string
+		resource corev1.ResourceName
+		capacity string
+		n1, n2   int64
+	}{
+		{"hugepages", "hugepages-2Mi", "3", 2, 0},
+		{"hugepages no node has", "hugepages-1Gi", "", 0, 0},
+		{"extended resource", "rdma/hca", "3", 2, 0},
+		{"extended resource in the domain of a backend", "hami.io/hca", "3", 2, 0},
+		{"extended resource no node lists", "example.com/priority", "", math.MaxInt64, math.MaxInt64},
+		{"backend resource", "hami.io/gpucores", "3", math.MaxInt64, math.MaxInt64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			one := corev1.ResourceList{tc.resource: resource.MustParse("1")}
+			current, resident := makeGPUPod("new", "default", "task-1", 1), makeGPUPod("resident", "default", "", 1)
+			current.Spec.Containers[0].Resources.Requests, resident.Spec.Containers[0].Resources.Requests = one, one
+			resident.Spec.NodeName = "n1"
+			live := makeNodeWithLabels("n1", nil)
+			if tc.capacity != "" {
+				live.Status.Allocatable = corev1.ResourceList{tc.resource: resource.MustParse(tc.capacity)}
+			}
+			s := &Scheduler{podLister: newTestPodLister(t, resident), nodeLister: newTestNodeLister(t, live)}
+			limits, err := s.hostResourceFitLimits(current, map[string]*NodeUsage{
+				"n1": {Node: makeNodeWithLabels("n1", nil)}, "n2": {Node: makeNodeWithLabels("n2", nil)},
+			})
+			assert.NilError(t, err)
+			assert.DeepEqual(t, limits, map[string]int64{"n1": tc.n1, "n2": tc.n2})
+		})
+	}
+}
+
+func TestHostResourceFitLimitsPendingDownsize(t *testing.T) {
+	current := makeGPUPod("new", "default", "task-1", 1)
+	current.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
+	existing := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "running", Namespace: "default"},
+		Spec: corev1.PodSpec{NodeName: "n1", Containers: []corev1.Container{{
+			Name: "worker", Resources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+			},
+		}}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{
+			Name: "worker", AllocatedResources: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("3")},
+		}}},
+	}
+	node := makeNodeWithLabels("n1", nil)
+	node.Status.Allocatable = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}
+	s := &Scheduler{podLister: newTestPodLister(t, existing)}
+	limits, err := s.hostResourceFitLimits(current, map[string]*NodeUsage{"n1": {Node: node}})
+	assert.NilError(t, err)
+	assert.Equal(t, int64(1), limits["n1"])
+}
+
+func TestHostResourceFitLimitsPodLevelResize(t *testing.T) {
+	cpu := func(value string) corev1.ResourceList {
+		return corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(value)}
+	}
+	current := makeGPUPod("new", "default", "task-1", 1)
+	current.Spec.Containers[0].Resources.Requests = cpu("1")
+	node := makeNodeWithLabels("n1", nil)
+	node.Status.Allocatable = cpu("4")
+
+	for _, tc := range []struct {
+		name       string
+		request    string
+		overhead   corev1.ResourceList
+		allocated  string
+		infeasible bool
+		wantSlots  int64
+	}{
+		{name: "pending downsize", request: "1", allocated: "3", wantSlots: 1},
+		{name: "allocation includes overhead", request: "1", overhead: cpu("1"), allocated: "2", wantSlots: 2},
+		{name: "downsize with overhead", request: "1", overhead: cpu("1"), allocated: "3", wantSlots: 1},
+		{name: "upscale with overhead", request: "3", overhead: cpu("1"), allocated: "2", wantSlots: 0},
+		{name: "infeasible upscale", request: "3", overhead: cpu("1"), allocated: "2", infeasible: true, wantSlots: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			existing := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "running", Namespace: "default"},
+				Spec: corev1.PodSpec{
+					NodeName:   "n1",
+					Containers: []corev1.Container{{Name: "worker"}},
+					Resources:  &corev1.ResourceRequirements{Requests: cpu(tc.request)},
+					Overhead:   tc.overhead,
+				},
+				Status: corev1.PodStatus{
+					Phase:              corev1.PodRunning,
+					AllocatedResources: cpu(tc.allocated),
+					Resources:          &corev1.ResourceRequirements{Requests: cpu(tc.allocated)},
+				},
+			}
+			if tc.infeasible {
+				existing.Status.Conditions = []corev1.PodCondition{{
+					Type: corev1.PodResizePending, Status: corev1.ConditionTrue, Reason: corev1.PodReasonInfeasible,
+				}}
+			}
+			s := &Scheduler{podLister: newTestPodLister(t, existing)}
+			limits, err := s.hostResourceFitLimits(current, map[string]*NodeUsage{"n1": {Node: node}})
+			assert.NilError(t, err)
+			assert.DeepEqual(t, limits, map[string]int64{"n1": tc.wantSlots})
+		})
+	}
+}
+
+func TestHostResourceFitLimitsPodLifecycle(t *testing.T) {
+	now := metav1.Now()
+	for _, tc := range []struct {
+		name        string
+		phase       corev1.PodPhase
+		terminating bool
+		bound       bool
+		cached      bool
+		cacheOnly   bool
+		memoryOnly  bool
+		want        int64
+		wantSlots   int64
+	}{
+		{name: "bound running", phase: corev1.PodRunning, bound: true, want: 2, wantSlots: 1},
+		{name: "bound terminating", phase: corev1.PodRunning, terminating: true, bound: true, want: 2, wantSlots: 1},
+		{name: "bound terminating memory", phase: corev1.PodRunning, terminating: true, bound: true, memoryOnly: true, want: 2, wantSlots: 1},
+		{name: "bound terminating in both caches", phase: corev1.PodRunning, terminating: true, bound: true, cached: true, want: 2, wantSlots: 1},
+		{name: "bound terminating cache only", phase: corev1.PodRunning, terminating: true, bound: true, cached: true, cacheOnly: true, want: 2, wantSlots: 1},
+		{name: "unbound active reservation", phase: corev1.PodPending, cached: true, want: 2, wantSlots: 1},
+		{name: "unbound terminating reservation", phase: corev1.PodPending, terminating: true, cached: true, want: 4, wantSlots: 2},
+		{name: "terminal pod", phase: corev1.PodSucceeded, bound: true, cached: true, want: 4, wantSlots: 2},
+		{name: "failed pod", phase: corev1.PodFailed, bound: true, cached: true, want: 4, wantSlots: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			current := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "new", Namespace: "default"}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourceMemory: resource.MustParse("1Gi")}}}}}}
+			existing := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "existing", Namespace: "default", UID: "existing"}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2"), corev1.ResourceMemory: resource.MustParse("2Gi")}}}}}, Status: corev1.PodStatus{Phase: tc.phase}}
+			if tc.memoryOnly {
+				existing.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU] = resource.MustParse("0")
+			}
+			if tc.terminating {
+				existing.DeletionTimestamp = &now
+			}
+			if tc.bound {
+				existing.Spec.NodeName = "n1"
+			}
+			node := makeNodeWithLabels("n1", nil)
+			node.Status.Allocatable = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourceMemory: resource.MustParse("4Gi")}
+			s := &Scheduler{podLister: newTestPodLister(t), podManager: device.NewPodManager()}
+			if !tc.cacheOnly {
+				s.podLister = newTestPodLister(t, existing)
+			}
+			if tc.cached {
+				s.podManager.AddPod(existing, "n1", nil)
+			}
+			limits, err := s.hostResourceFitLimits(current, map[string]*NodeUsage{"n1": {Node: node}})
+			assert.NilError(t, err)
+			assert.Equal(t, tc.want, limits["n1"])
+
+			node.Status.Allocatable = corev1.ResourceList{corev1.ResourcePods: resource.MustParse("2")}
+			limits, err = s.hostResourceFitLimits(current, map[string]*NodeUsage{"n1": {Node: node}})
+			assert.NilError(t, err)
+			assert.Equal(t, tc.wantSlots, limits["n1"])
+		})
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -752,7 +1217,7 @@ func TestRejectNodesBySuperpod(t *testing.T) {
 		assert.Equal(t, 1, rejected)
 		assert.Equal(t, 1, len(nodes))
 		assert.Assert(t, nodes["node-sp1"] != nil)
-		assert.Equal(t, common.SuperpodNodeOutside, failed["node-plain"])
+		assert.Equal(t, singleNodeReason(common.SuperpodNodeOutside), failed["node-plain"])
 	})
 
 	t.Run("anchored rejects nodes in different superpod", func(t *testing.T) {
@@ -769,7 +1234,7 @@ func TestRejectNodesBySuperpod(t *testing.T) {
 		assert.Equal(t, 1, rejected)
 		assert.Equal(t, 1, len(nodes))
 		assert.Assert(t, nodes["node-sp1"] != nil)
-		assert.Equal(t, common.SuperpodMismatch, failed["node-sp2"])
+		assert.Equal(t, singleNodeReason(common.SuperpodMismatch), failed["node-sp2"])
 	})
 
 	t.Run("anchored keeps nodes in task superpod", func(t *testing.T) {
@@ -804,7 +1269,7 @@ func TestRejectNodesBySuperpod(t *testing.T) {
 		assert.Equal(t, 1, rejected)
 		assert.Equal(t, 1, len(nodes))
 		assert.Assert(t, nodes["node-sp2"] != nil)
-		assert.Equal(t, common.SuperpodInsufficientCapacity, failed["node-sp1"])
+		assert.Equal(t, singleNodeReason(common.SuperpodInsufficientCapacity), failed["node-sp1"])
 	})
 
 	t.Run("unanchored keeps superpod with sufficient capacity", func(t *testing.T) {
@@ -847,8 +1312,8 @@ func TestRejectNodesBySuperpod(t *testing.T) {
 		assert.Assert(t, nodes["node-best-fit"] != nil)
 		assert.Assert(t, nodes["node-too-small"] == nil)
 		assert.Assert(t, nodes["node-larger"] == nil)
-		assert.Equal(t, common.SuperpodInsufficientCapacity, failed["node-too-small"])
-		assert.Equal(t, common.SuperpodNotBestFit, failed["node-larger"])
+		assert.Equal(t, singleNodeReason(common.SuperpodInsufficientCapacity), failed["node-too-small"])
+		assert.Equal(t, singleNodeReason(common.SuperpodNotBestFit), failed["node-larger"])
 	})
 
 	t.Run("spread keeps all superpods that fit", func(t *testing.T) {
@@ -890,7 +1355,7 @@ func TestRejectNodesBySuperpod(t *testing.T) {
 
 		assert.Equal(t, 1, rejected)
 		assert.Equal(t, 0, len(nodes))
-		assert.Equal(t, common.SuperpodNodeOutside, failed["node-plain"])
+		assert.Equal(t, singleNodeReason(common.SuperpodNodeOutside), failed["node-plain"])
 	})
 
 	t.Run("unanchored with zero totalPods keeps all superpod nodes", func(t *testing.T) {
@@ -916,6 +1381,7 @@ func TestRejectNodesBySuperpod(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestCollectRackFittingPods(t *testing.T) {
+	resetSuperpodTestDevices(t)
 	ctx := &superpodContext{
 		TaskID:          "task-1",
 		RackFittingPods: make(map[string]map[string]int64),
@@ -1424,16 +1890,34 @@ func TestResolveTaskIDSuperpodTotal(t *testing.T) {
 		assert.Equal(t, int64(2), total)
 	})
 
-	t.Run("invalid template request is returned", func(t *testing.T) {
-		pod := makeGPUPod("template", "default", "", 1)
-		pod.Spec.Containers[0].Resources.Limits["hami.io/gpu"] = resource.MustParse("1.5")
-		replicas := int32(1)
-		replicaSetLister, _, _ := newSuperpodTestListers(t, &appsv1.ReplicaSet{
+	t.Run("replicas of an unreadable template are counted", func(t *testing.T) {
+		invalidPod := makeGPUPod("invalid-template", "default", "", 1)
+		invalidPod.Spec.Containers[0].Resources.Limits["hami.io/gpu"] = resource.MustParse("1.5")
+		validPod := makeGPUPod("valid-template", "default", "", 1)
+		one := int32(1)
+		two := int32(2)
+
+		onlyInvalidLister, _, _ := newSuperpodTestListers(t, &appsv1.ReplicaSet{
 			ObjectMeta: metav1.ObjectMeta{Name: "invalid", Namespace: "default", Labels: map[string]string{util.TaskIDLabel: "task-1"}},
-			Spec:       appsv1.ReplicaSetSpec{Replicas: &replicas, Template: corev1.PodTemplateSpec{Spec: pod.Spec}},
+			Spec:       appsv1.ReplicaSetSpec{Replicas: &one, Template: corev1.PodTemplateSpec{Spec: invalidPod.Spec}},
 		})
-		_, err := resolveTaskIDSuperpodTotal(replicaSetLister, "default", "task-1")
-		assert.Assert(t, err != nil)
+		total, err := resolveTaskIDSuperpodTotal(onlyInvalidLister, "default", "task-1")
+		assert.NilError(t, err)
+		assert.Equal(t, int64(1), total)
+
+		mixedLister, _, _ := newSuperpodTestListers(t,
+			&appsv1.ReplicaSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "invalid", Namespace: "default", Labels: map[string]string{util.TaskIDLabel: "task-1"}},
+				Spec:       appsv1.ReplicaSetSpec{Replicas: &one, Template: corev1.PodTemplateSpec{Spec: invalidPod.Spec}},
+			},
+			&appsv1.ReplicaSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "valid", Namespace: "default", Labels: map[string]string{util.TaskIDLabel: "task-1"}},
+				Spec:       appsv1.ReplicaSetSpec{Replicas: &two, Template: corev1.PodTemplateSpec{Spec: validPod.Spec}},
+			},
+		)
+		total, err = resolveTaskIDSuperpodTotal(mixedLister, "default", "task-1")
+		assert.NilError(t, err)
+		assert.Equal(t, int64(3), total)
 	})
 }
 
@@ -1441,6 +1925,8 @@ func TestSuperpodOwnerReplicas(t *testing.T) {
 	resetSuperpodTestDevices(t)
 	replicas := int32(3)
 	zero := int32(0)
+	four := int32(4)
+	two := int32(2)
 
 	tests := []struct {
 		name      string
@@ -1478,6 +1964,47 @@ func TestSuperpodOwnerReplicas(t *testing.T) {
 			},
 			wantTotal: 3,
 			wantFound: true,
+		},
+		{
+			name: "Job parallelism is capped at its completions",
+			kind: "Job",
+			object: &batchv1.Job{
+				ObjectMeta: metav1.ObjectMeta{Name: "owner", Namespace: "default"},
+				Spec:       batchv1.JobSpec{Parallelism: &four, Completions: &two},
+			},
+			wantTotal: 2,
+			wantFound: true,
+		},
+		{
+			name: "Job counts only the completions still outstanding",
+			kind: "Job",
+			object: &batchv1.Job{
+				ObjectMeta: metav1.ObjectMeta{Name: "owner", Namespace: "default"},
+				Spec:       batchv1.JobSpec{Parallelism: &four, Completions: &four},
+				Status:     batchv1.JobStatus{Succeeded: 3},
+			},
+			wantTotal: 1,
+			wantFound: true,
+		},
+		{
+			name: "Job without completions keeps its parallelism",
+			kind: "Job",
+			object: &batchv1.Job{
+				ObjectMeta: metav1.ObjectMeta{Name: "owner", Namespace: "default"},
+				Spec:       batchv1.JobSpec{Parallelism: &four},
+				Status:     batchv1.JobStatus{Succeeded: 3},
+			},
+			wantTotal: 4,
+			wantFound: true,
+		},
+		{
+			name: "Job with every completion done is not considered resolved",
+			kind: "Job",
+			object: &batchv1.Job{
+				ObjectMeta: metav1.ObjectMeta{Name: "owner", Namespace: "default"},
+				Spec:       batchv1.JobSpec{Parallelism: &two, Completions: &two},
+				Status:     batchv1.JobStatus{Succeeded: 2},
+			},
 		},
 		{
 			name: "zero replicas are not considered resolved",
@@ -1703,14 +2230,14 @@ func TestApplySuperpodFilter_UnanchoredCapacityFilter(t *testing.T) {
 
 		// sp-1 is too small for the whole task: its node is rejected.
 		assert.Assert(t, nodes["n-sp1"] == nil, "node of a superpod with insufficient capacity should be rejected")
-		assert.Equal(t, common.SuperpodInsufficientCapacity, failed["n-sp1"])
+		assert.Equal(t, singleNodeReason(common.SuperpodInsufficientCapacity), failed["n-sp1"])
 		// sp-2 can hold the whole task: both of its nodes survive.
 		assert.Assert(t, nodes["n-sp2a"] != nil, "node of a sufficient superpod should survive")
 		assert.Assert(t, nodes["n-sp2b"] != nil, "node of a sufficient superpod should survive")
 		// The plain node (no superpod label) is rejected: superpod-aware
 		// scheduling only considers nodes carrying a superpod label.
 		assert.Assert(t, nodes["n-plain"] == nil, "plain node should be rejected under the superpod policy")
-		assert.Equal(t, common.SuperpodNodeOutside, failed["n-plain"])
+		assert.Equal(t, singleNodeReason(common.SuperpodNodeOutside), failed["n-plain"])
 		assert.Equal(t, 2, len(nodes))
 	})
 
@@ -1828,6 +2355,7 @@ func TestApplySuperpodFilter_UnanchoredCapacityFilter(t *testing.T) {
 		anchored := makeGPUPod("anchored", "default", "task-anchored", 1)
 		anchored.Labels[util.TaskIDLabel] = "task-anchored"
 		anchored.Labels[util.SuperpodTotalRequestLabel] = "4"
+		anchored.Annotations = map[string]string{util.SuperpodAdmittedTotalAnnotation: "4"}
 		anchored.Spec.NodeName = "n-sp1"
 		scheduling := makeGPUPod("scheduling", "default", "task-new", 1)
 		scheduling.Labels[util.TaskIDLabel] = "task-new"
@@ -1859,7 +2387,7 @@ func TestApplySuperpodFilter_UnanchoredCapacityFilter(t *testing.T) {
 		// capacity for four new-task replicas.
 		assert.Equal(t, int64(4), ctx.superpodCapacities["sp-1"])
 		assert.Assert(t, nodes["n-sp1"] == nil, "new task must not consume capacity reserved for the anchored task")
-		assert.Equal(t, common.SuperpodInsufficientCapacity, failed["n-sp1"])
+		assert.Equal(t, singleNodeReason(common.SuperpodInsufficientCapacity), failed["n-sp1"])
 	})
 
 	t.Run("empty superpod set returns an empty capacity map", func(t *testing.T) {
@@ -1873,6 +2401,87 @@ func TestApplySuperpodFilter_UnanchoredCapacityFilter(t *testing.T) {
 	// collectSuperpodCapacities requires a fully initialized Scheduler with
 	// a real nodeManager (getNodesUsage → ListNodes dereferences it), so
 	// every unanchored-mode test must use newSuperpodTestScheduler().
+}
+
+// A Job runs at most its outstanding completions at once. The capacity filter
+// must size the task the same way, or it rejects superpods that can hold every
+// pod the Job will run and the pod stays Pending.
+func TestApplySuperpodFilter_JobSizedByOutstandingCompletions(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	four, two := int32(4), int32(2)
+	tests := []struct {
+		name      string
+		job       batchv1.JobSpec
+		succeeded int32
+		// GPUs (one share each) on the node of sp-1 and sp-2; 0 means no node.
+		sp1, sp2   int
+		wantKept   []string
+		wantReason map[string]string
+	}{
+		{
+			name:     "parallelism above completions fits the completions",
+			job:      batchv1.JobSpec{Parallelism: &four, Completions: &two},
+			sp1:      2,
+			wantKept: []string{"n-sp1"},
+		},
+		{
+			name:      "a retried pod needs room only for itself",
+			job:       batchv1.JobSpec{Parallelism: &four, Completions: &four},
+			succeeded: 3,
+			sp1:       1,
+			wantKept:  []string{"n-sp1"},
+		},
+		{
+			name:       "binpack picks the smallest superpod that holds the pods the Job runs",
+			job:        batchv1.JobSpec{Parallelism: &four, Completions: &two},
+			sp1:        2,
+			sp2:        4,
+			wantKept:   []string{"n-sp1"},
+			wantReason: map[string]string{"n-sp2": common.SuperpodNotBestFit},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newSuperpodTestScheduler()
+			job := &batchv1.Job{
+				ObjectMeta: metav1.ObjectMeta{Name: "train", Namespace: "default"},
+				Spec:       tt.job,
+				Status:     batchv1.JobStatus{Succeeded: tt.succeeded},
+			}
+			rsLister, stsLister, jobLister := newSuperpodTestListers(t, job)
+			s.replicaSetLister, s.statefulSetLister, s.jobLister = rsLister, stsLister, jobLister
+
+			nodes := map[string]*NodeUsage{}
+			for name, gpus := range map[string]int{"n-sp1": tt.sp1, "n-sp2": tt.sp2} {
+				if gpus == 0 {
+					continue
+				}
+				labels := map[string]string{util.SuperPodIDLabel: name[len("n-"):]}
+				s.registerSuperpodNode(name, labels, gpus, 1)
+				nodes[name] = makeNodeUsageWithPhysicalCount(name, labels, gpus, 1, 0)
+			}
+			pod := makeGPUPod("train-pod", "default", "train", 1)
+			pod.Labels[util.TaskIDLabel] = "train"
+			pod.OwnerReferences = []metav1.OwnerReference{{Kind: "Job", Name: "train"}}
+			ctx := &superpodContext{
+				TaskID:          "train",
+				Superpods:       map[string]struct{}{},
+				PreferredRacks:  map[string]struct{}{},
+				RackFittingPods: make(map[string]map[string]int64),
+			}
+			failed := map[string]string{}
+
+			assert.NilError(t, s.applySuperpodFilter(ctx, pod, &nodes, failed))
+
+			for _, name := range tt.wantKept {
+				assert.Assert(t, nodes[name] != nil, "%s should be kept, failed: %v", name, failed)
+			}
+			assert.Equal(t, len(tt.wantKept), len(nodes))
+			for name, reason := range tt.wantReason {
+				assert.Equal(t, singleNodeReason(reason), failed[name])
+			}
+		})
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1903,6 +2512,132 @@ func TestApplySuperpodFilter_AnchoredRejectsOtherSuperpods(t *testing.T) {
 	// Only sp-1 node should survive.
 	assert.Equal(t, 1, len(nodes))
 	assert.Assert(t, nodes["n-sp1"] != nil)
-	assert.Equal(t, common.SuperpodMismatch, failed["n-sp2"])
-	assert.Equal(t, common.SuperpodNodeOutside, failed["n-plain"])
+	assert.Equal(t, singleNodeReason(common.SuperpodMismatch), failed["n-sp2"])
+	assert.Equal(t, singleNodeReason(common.SuperpodNodeOutside), failed["n-plain"])
+}
+
+// The hand-written inventory fixtures use the NVIDIA registration format and
+// include both healthy and unhealthy devices.
+func TestFilterSuperpodRejectsUnhealthyCapacity(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	pod := makeGPUPod("worker", "superpod-health", "task", 1)
+	pod.Labels[util.TaskIDLabel] = "task"
+	pod.Labels[util.SuperpodTotalRequestLabel] = "4"
+	pod.Annotations = map[string]string{util.NodeSchedulerPolicyAnnotationKey: util.NodeSchedulerPolicySuperpod.String()}
+	pods := []*corev1.Pod{pod}
+	for i := 1; i < 4; i++ {
+		replica := pod.DeepCopy()
+		replica.Name = fmt.Sprintf("worker-%d", i)
+		replica.UID = types.UID(fmt.Sprintf("worker-%d-uid", i))
+		pods = append(pods, replica)
+	}
+	s := schedulerWithPods(t, pods...)
+	t.Cleanup(s.Stop)
+	previousClient := client.KubeClient
+	client.KubeClient = s.kubeClient
+	t.Cleanup(func() { client.KubeClient = previousClient })
+	s.superpodInformersSynced = true
+	bad := makeNodeWithLabels("bad", map[string]string{util.SuperPodIDLabel: "bad-sp"})
+	good := makeNodeWithLabels("good", map[string]string{util.SuperPodIDLabel: "good-sp"})
+	bad.Annotations = map[string]string{nvidia.RegisterAnnos: `[{"id":"GPU-bad-0","count":10,"devmem":8192,"devcore":100,"type":"NVIDIA-Tesla T4","health":true},{"id":"GPU-bad-1","index":1,"count":10,"devmem":8192,"devcore":100,"type":"NVIDIA-Tesla T4"}]`}
+	good.Annotations = map[string]string{nvidia.RegisterAnnos: `[{"id":"GPU-good-0","count":10,"devmem":8192,"devcore":100,"type":"NVIDIA-Tesla T4","health":true},{"id":"GPU-good-1","index":1,"count":10,"devmem":8192,"devcore":100,"type":"NVIDIA-Tesla T4","health":true},{"id":"GPU-good-2","index":2,"count":10,"devmem":8192,"devcore":100,"type":"NVIDIA-Tesla T4","health":true}]`}
+	bad.Status.Allocatable = corev1.ResourceList{"hami.io/gpu": resource.MustParse("10")}
+	good.Status.Allocatable = corev1.ResourceList{"hami.io/gpu": resource.MustParse("30")}
+	s.nodeLister = newTestNodeLister(t, bad, good)
+	backend := device.GetDevices()[nvidia.NvidiaGPUDevice]
+	for _, node := range []*corev1.Node{bad, good} {
+		infos, err := backend.GetNodeDevices(*node)
+		assert.NilError(t, err)
+		values := make([]device.DeviceInfo, 0, len(infos))
+		for _, info := range infos {
+			values = append(values, *info)
+		}
+		s.addNode(node.Name, &device.NodeInfo{ID: node.Name, Node: node, Devices: map[string][]device.DeviceInfo{nvidia.NvidiaGPUDevice: values}})
+	}
+	names := []string{bad.Name, good.Name}
+	for _, replica := range pods {
+		result, err := s.Filter(extenderv1.ExtenderArgs{Pod: replica, NodeNames: &names})
+		assert.NilError(t, err)
+		assert.Assert(t, result.NodeNames != nil, "replica %s was not scheduled: %v", replica.Name, result.FailedNodes)
+		assert.DeepEqual(t, *result.NodeNames, []string{good.Name})
+		pi, ok := s.podManager.GetPod(replica)
+		assert.Assert(t, ok, "replica %s has no reservation", replica.Name)
+		assert.Equal(t, pi.NodeID, good.Name)
+	}
+}
+
+func TestSuperpodReleasedAllocationDoesNotAnchorOrReserve(t *testing.T) {
+	resetSuperpodTestDevices(t)
+	resetQuotaManager(t)
+
+	newTaskPod := func(name, taskID string) *corev1.Pod {
+		pod := makeGPUPod(name, "default", taskID, 1)
+		pod.UID = types.UID(name + "-uid")
+		pod.Labels[util.TaskIDLabel] = taskID
+		pod.Labels[util.SuperpodTotalRequestLabel] = "2"
+		pod.Annotations = map[string]string{
+			util.NodeSchedulerPolicyAnnotationKey: util.NodeSchedulerPolicySuperpod.String(),
+		}
+		return pod
+	}
+
+	a0 := newTaskPod("a-0", "task-a")
+	a1 := newTaskPod("a-1", "task-a")
+	b0 := newTaskPod("b-0", "task-b")
+
+	s := schedulerWithPods(t, a0, b0)
+	t.Cleanup(s.Stop)
+	previousClient := client.KubeClient
+	client.KubeClient = s.kubeClient
+	t.Cleanup(func() { client.KubeClient = previousClient })
+
+	node := makeNodeWithLabels("n1", map[string]string{util.SuperPodIDLabel: "sp-1"})
+	node.Status.Allocatable = corev1.ResourceList{corev1.ResourcePods: resource.MustParse("110")}
+	s.superpodInformersSynced = true
+	s.nodeLister = newTestNodeLister(t, node)
+	s.addNode("n1", &device.NodeInfo{
+		ID:   "n1",
+		Node: node,
+		Devices: map[string][]device.DeviceInfo{
+			nvidia.NvidiaGPUDevice: {
+				makeGPUDeviceInfo("n1-gpu0", 0, 1),
+				makeGPUDeviceInfo("n1-gpu1", 1, 1),
+			},
+		},
+	})
+	names := []string{"n1"}
+
+	// a-0 passes Filter on n1, then kube-scheduler gives up the cycle.
+	got, err := s.Filter(extenderv1.ExtenderArgs{Pod: a0, NodeNames: &names})
+	assert.NilError(t, err)
+	assert.Assert(t, got.NodeNames != nil && len(*got.NodeNames) == 1)
+
+	filtered, err := s.kubeClient.CoreV1().Pods("default").Get(context.Background(), "a-0", metav1.GetOptions{})
+	assert.NilError(t, err)
+	s.onUpdatePod(a0, filtered)
+	failed := withSchedulingFailure(filtered, "Permit timeout")
+	s.onUpdatePod(filtered, failed)
+
+	// Keep the stale assigned-node annotation in the pod lister, simulating the
+	// window before the cleanup patch reaches the informer.
+	s.podLister = newTestPodLister(t, failed, b0)
+
+	_, held := s.podManager.GetPod(failed)
+	assert.Assert(t, !held, "allocation of a-0 should be released")
+	assert.Assert(t, s.reservationReleased(failed))
+	assert.Equal(t, "n1", failed.Annotations[util.AssignedNodeAnnotations])
+
+	_, overall, _, err := s.getNodesUsage(nil, nil)
+	assert.NilError(t, err)
+	reservations, err := s.collectAnchoredTaskReservations(map[string]struct{}{"sp-1": {}}, *overall, b0)
+	assert.NilError(t, err)
+	assert.Equal(t, int64(0), reservations["sp-1"])
+
+	got, err = s.Filter(extenderv1.ExtenderArgs{Pod: b0, NodeNames: &names})
+	assert.NilError(t, err)
+	assert.Assert(t, got.NodeNames != nil && len(*got.NodeNames) == 1, "b-0 should fit in sp-1 after a-0 was released, failed nodes: %v", got.FailedNodes)
+
+	ctx := s.prepareSuperpodContext(a1, util.NodeSchedulerPolicySuperpod.String())
+	assert.Assert(t, ctx != nil)
+	assert.Assert(t, !ctx.TaskAnchored, "task-a should not be anchored by a released allocation, got superpods %v", ctx.Superpods)
 }

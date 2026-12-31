@@ -13,6 +13,18 @@
 {{- fail "devicePlugin.hostPIDBroker requires devicePlugin.hostPID" }}
 {{- end }}
 {{- if .Values.devicePlugin.enabled }}
+{{- $numaRefitCASecret := "" }}
+{{- $numaRefitCAKey := "ca.crt" }}
+{{- if and .Values.devicePlugin.numaRefit .Values.devicePlugin.numaRefit.enabled (not .Values.devicePlugin.numaRefit.caFile) }}
+  {{- if .Values.devicePlugin.numaRefit.caSecret }}
+    {{- $numaRefitCASecret = .Values.devicePlugin.numaRefit.caSecret }}
+  {{- else if and (not .Values.devicePlugin.numaRefit.schedulerEndpoint) .Values.scheduler.admissionWebhook.enabled (or .Values.scheduler.patch.enabled .Values.scheduler.certManager.enabled) }}
+    {{- $numaRefitCASecret = include "hami-vgpu.scheduler.tls" . }}
+    {{- if and .Values.scheduler.patch.enabled (not .Values.scheduler.certManager.enabled) }}
+      {{- $numaRefitCAKey = "ca" }}
+    {{- end }}
+  {{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -43,6 +55,7 @@ spec:
         hami.io/webhook: ignore
         {{- include "hami-vgpu.selectorLabels" . | nindent 8 }}
       annotations:
+        checksum/hami-device-plugin-config: {{ include (print $.Template.BasePath "/device-plugin/configmap.yaml") . | sha256sum }}
         checksum/hami-scheduler-config: {{ include (print $.Template.BasePath "/scheduler/configmap.yaml") . | sha256sum }}
         checksum/hami-scheduler-device-config: {{ include (print $.Template.BasePath "/scheduler/device-configmap.yaml") . | sha256sum }}
       {{- if .Values.devicePlugin.podAnnotations }}
@@ -190,7 +203,7 @@ spec:
             - name: MOFED_ENABLED
               value: {{ .Values.devicePlugin.mofedEnabled | quote }}
             {{- end }}
-            {{- if eq (.Values.scheduler.defaultSchedulerPolicy.gpuSchedulerPolicy | default "spread")  "topology-aware" }}
+            {{- if has "topology-aware" (splitList "," (nospace (.Values.scheduler.defaultSchedulerPolicy.gpuSchedulerPolicy | default "spread"))) }}
             - name: ENABLE_TOPOLOGY_SCORE
               value: "true"
             {{- end }}
@@ -198,16 +211,12 @@ spec:
             {{- if .enabled }}
             - name: HAMI_SCHEDULER_ENDPOINT
               value: {{ .schedulerEndpoint | default (printf "https://%s.%s.svc:%v" (include "hami-vgpu.scheduler" $) (include "hami-vgpu.namespace" $) ($.Values.scheduler.service.httpPort | default 443)) | quote }}
-            {{- if .tlsInsecure }}
-            - name: HAMI_SCHEDULER_TLS_INSECURE
-              value: "true"
-            {{- end }}
             {{- if .caFile }}
             - name: HAMI_SCHEDULER_CA_FILE
               value: {{ .caFile | quote }}
-            {{- else if .caSecret }}
+            {{- else if $numaRefitCASecret }}
             - name: HAMI_SCHEDULER_CA_FILE
-              value: "/etc/hami/numa-refit-ca/ca.crt"
+              value: "/etc/hami/numa-refit-ca/{{ $numaRefitCAKey }}"
             {{- end }}
             {{- end }}
             {{- end }}
@@ -272,7 +281,7 @@ spec:
               mountPath: /host
               readOnly: true
             {{- end }}
-            {{- if and .Values.devicePlugin.numaRefit .Values.devicePlugin.numaRefit.enabled .Values.devicePlugin.numaRefit.caSecret }}
+            {{- if $numaRefitCASecret }}
             - name: numa-refit-ca
               mountPath: /etc/hami/numa-refit-ca
               readOnly: true
@@ -281,7 +290,7 @@ spec:
             - name: hostpid-broker
               mountPath: /var/run/hami/hostpid
             {{- end }}
-            {{- if and (typeIs "string" .Values.devicePlugin.nvidiaDriverRoot) (ne .Values.devicePlugin.nvidiaDriverRoot "auto") }}
+            {{- if and (kindIs "string" .Values.devicePlugin.nvidiaDriverRoot) .Values.devicePlugin.nvidiaDriverRoot (ne .Values.devicePlugin.nvidiaDriverRoot "auto") }}
             # We always mount the driver root at /driver-root in the container.
             # This is required for CDI detection to work correctly.
             - name: driver-root
@@ -372,17 +381,20 @@ spec:
             - name: nvidia-caps
               mountPath: /dev/nvidia-caps
             {{- end }}
-            {{- if and (typeIs "string" .Values.devicePlugin.nvidiaDriverRoot) (ne .Values.devicePlugin.nvidiaDriverRoot "auto") }}
+            {{- if and (kindIs "string" .Values.devicePlugin.nvidiaDriverRoot) .Values.devicePlugin.nvidiaDriverRoot (ne .Values.devicePlugin.nvidiaDriverRoot "auto") }}
             - name: driver-root
               mountPath: /driver-root
               readOnly: true
               mountPropagation: HostToContainer
             {{- end }}
       volumes:
-        {{- if and .Values.devicePlugin.numaRefit .Values.devicePlugin.numaRefit.enabled .Values.devicePlugin.numaRefit.caSecret }}
+        {{- if $numaRefitCASecret }}
         - name: numa-refit-ca
           secret:
-            secretName: {{ .Values.devicePlugin.numaRefit.caSecret }}
+            secretName: {{ $numaRefitCASecret }}
+            items:
+              - key: {{ $numaRefitCAKey }}
+                path: {{ $numaRefitCAKey }}
         {{- end }}
         - name: ctrs
           hostPath:
@@ -426,7 +438,7 @@ spec:
             path: /
             type: Directory
         {{- end }}
-        {{- if and (typeIs "string" .Values.devicePlugin.nvidiaDriverRoot) (ne .Values.devicePlugin.nvidiaDriverRoot "auto") }}
+        {{- if and (kindIs "string" .Values.devicePlugin.nvidiaDriverRoot) .Values.devicePlugin.nvidiaDriverRoot (ne .Values.devicePlugin.nvidiaDriverRoot "auto") }}
         - name: driver-root
           hostPath:
             path: {{ .Values.devicePlugin.nvidiaDriverRoot }}

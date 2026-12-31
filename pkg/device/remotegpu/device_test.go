@@ -19,6 +19,7 @@ package remotegpu
 import (
 	"context"
 	"errors"
+	"math"
 	"runtime"
 	"strings"
 	"testing"
@@ -28,13 +29,14 @@ import (
 	"gotest.tools/v3/assert/cmp"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
 	"github.com/Project-HAMi/HAMi/pkg/device/common"
+	"github.com/Project-HAMi/HAMi/pkg/util"
 )
 
 func testConfig() RemoteGPUConfig {
@@ -734,7 +736,7 @@ func TestFit_ConcurrentRefreshKeepsHealthAndReservationsConsistent(t *testing.T)
 	unexpectedFits := 0
 	for range 10000 {
 		req := request(1, 0)
-		fit, _, _, _ := dev.tryFit(usage, []string{"gpu-a"}, req, []phasedRequest{{request: req}}, &corev1.Pod{}, nil)
+		fit, _, _, _ := dev.tryFit(usage, []string{"gpu-a"}, req, []phasedRequest{{request: req}}, &corev1.Pod{}, nil, nil)
 		if fit {
 			unexpectedFits++
 		}
@@ -996,6 +998,74 @@ func TestGenerateResourceRequests(t *testing.T) {
 	assert.Equal(t, empty.Nums, int64(0))
 }
 
+// The API server rejects fractions and negatives only after mutating
+// admission, and accepts a whole number past int64. Admission has to deny
+// those: a count it cannot read used to skip admission, and the pod was then
+// placed by the default scheduler without a card. The scheduler rejects them
+// too, for a pod admitted without the webhook.
+func TestRequestQuantities(t *testing.T) {
+	dev := InitRemoteGPUDevice(testConfig())
+	count := corev1.ResourceName(RemoteGPUResourceCount)
+	mem := corev1.ResourceName(RemoteGPUResourceMemory)
+	q := resource.MustParse
+
+	tests := []struct {
+		name        string
+		limits      corev1.ResourceList
+		wantMutated bool
+		wantNums    int64
+		wantMemreq  int64
+		wantInvalid bool
+	}{
+		{name: "missing count"},
+		{name: "zero count", limits: corev1.ResourceList{count: q("0m")}, wantMutated: true},
+		{name: "zero count with a huge exponent", limits: corev1.ResourceList{count: q("0e1000000")}, wantMutated: true},
+		{name: "count and memory", limits: corev1.ResourceList{count: q("1000m"), mem: q("3000")}, wantMutated: true, wantNums: 1, wantMemreq: 3000},
+		{name: "largest count", limits: corev1.ResourceList{count: q("9223372036854775807")}, wantMutated: true, wantNums: math.MaxInt64},
+		{name: "count at the largest exponent", limits: corev1.ResourceList{count: q("9e18")}, wantMutated: true, wantNums: 9e18},
+		{name: "zero memory", limits: corev1.ResourceList{count: q("1"), mem: q("0")}, wantMutated: true, wantNums: 1},
+		{name: "memory without a card", limits: corev1.ResourceList{count: q("0"), mem: q("1e19")}, wantMutated: true},
+		{name: "fractional count", limits: corev1.ResourceList{count: q("500m")}, wantInvalid: true},
+		{name: "negative count", limits: corev1.ResourceList{count: q("-1")}, wantInvalid: true},
+		{name: "count past int64", limits: corev1.ResourceList{count: q("9223372036854775808")}, wantInvalid: true},
+		{name: "count far past int64", limits: corev1.ResourceList{count: q("1e19")}, wantInvalid: true},
+		{name: "count with a huge exponent", limits: corev1.ResourceList{count: q("1e1000000")}, wantInvalid: true},
+		{name: "count with a tiny exponent", limits: corev1.ResourceList{count: q("1e-1000000")}, wantInvalid: true},
+		{name: "negative memory", limits: corev1.ResourceList{count: q("1"), mem: q("-100")}, wantInvalid: true},
+		{name: "memory past int64", limits: corev1.ResourceList{count: q("1"), mem: q("9223372036854775808")}, wantInvalid: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctr := &corev1.Container{Name: "worker", Resources: corev1.ResourceRequirements{Limits: tt.limits}}
+			pod := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{*ctr}}}
+
+			mutated, err := dev.MutateAdmission(&pod.Spec.Containers[0], pod)
+			req, reqErr := dev.GenerateResourceRequests(ctr)
+
+			if tt.wantInvalid {
+				for _, err := range []error{err, reqErr} {
+					var invalid *device.ErrInvalidDeviceRequest
+					assert.Assert(t, errors.As(err, &invalid), "expected ErrInvalidDeviceRequest, got %v", err)
+				}
+				assert.Equal(t, mutated, false)
+				assert.Equal(t, len(pod.Spec.Containers[0].Env), 0)
+				assert.Equal(t, len(pod.Labels), 0)
+				assert.DeepEqual(t, req, device.ContainerDeviceRequest{})
+				return
+			}
+			assert.NilError(t, err)
+			assert.NilError(t, reqErr)
+			assert.Equal(t, mutated, tt.wantMutated)
+			if tt.wantNums == 0 {
+				assert.DeepEqual(t, req, device.ContainerDeviceRequest{})
+				return
+			}
+			assert.DeepEqual(t, req, device.ContainerDeviceRequest{Nums: tt.wantNums, Type: RemoteGPUCommonWord, Memreq: tt.wantMemreq, Coresreq: 100})
+		})
+	}
+}
+
 // Each pod gets its own server, on a port above the node's own one.
 func TestPatchAnnotations_WritesResolvedEndpoint(t *testing.T) {
 	dev := InitRemoteGPUDevice(testConfig())
@@ -1039,6 +1109,26 @@ func TestCheckHealth_AlwaysHealthy(t *testing.T) {
 	health, needUpdate := dev.CheckHealth(RemoteGPUDevice, &corev1.Node{})
 	assert.Equal(t, health, true)
 	assert.Equal(t, needUpdate, true)
+}
+
+func TestCheckHealth_ClientServerClient(t *testing.T) {
+	dev := &RemoteGPUDevices{pool: newPool(DefaultLupinePort), seenRev: map[string]uint64{}}
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node"}}
+	healthy, update := dev.CheckHealth(RemoteGPUDevice, node)
+	assert.Equal(t, healthy, true)
+	assert.Equal(t, update, true)
+	healthy, update = dev.CheckHealth(RemoteGPUDevice, node)
+	assert.Equal(t, healthy, true)
+	assert.Equal(t, update, false)
+
+	node.Labels = map[string]string{LupineServerLabel: ""}
+	healthy, update = dev.CheckHealth(RemoteGPUDevice, node)
+	assert.Equal(t, healthy, true)
+	assert.Equal(t, update, false)
+	delete(node.Labels, LupineServerLabel)
+	healthy, update = dev.CheckHealth(RemoteGPUDevice, node)
+	assert.Equal(t, healthy, true)
+	assert.Equal(t, update, true)
 }
 
 // CUDA_VISIBLE_DEVICES limits the pod to its own cards, so the rest of the
@@ -1377,9 +1467,13 @@ func TestValidateReservedServer_RequiresTheBooking(t *testing.T) {
 	annos := map[string]string{}
 	dev.PatchAnnotations(pod, &annos, allocated)
 	assert.NilError(t, dev.ValidateReservedServer(pod, allocated))
+	assert.Assert(t, dev.pool.binding["uid-p"], "Bind pins the booking")
+	dev.UnpinReservation(pod, false)
+	assert.Assert(t, !dev.pool.binding["uid-p"])
 
 	dev.pool.release(pod.UID)
 	assert.ErrorContains(t, dev.ValidateReservedServer(pod, allocated), "booking")
+	assert.Assert(t, !dev.pool.binding["uid-p"], "nothing to pin")
 }
 
 // A later container of the pod may be the one another pod is in the way of.
@@ -1445,7 +1539,7 @@ func TestPatchAnnotations_ListsTheVisibleCards(t *testing.T) {
 	assert.Assert(t, !ok)
 	for key := range got {
 		if strings.HasPrefix(key, VisibleDevicesAnnoPrefix) {
-			assert.Equal(t, len(validation.IsQualifiedName(key)), 0, key)
+			assert.Equal(t, len(content.IsLabelKey(key)), 0, key)
 		}
 	}
 	u := dev.pool.usage("gpu-a/GPU-2", "")
@@ -1473,4 +1567,120 @@ func TestMutateAdmission_WiresTheVisibleCards(t *testing.T) {
 		}
 	}
 	assert.Equal(t, found, 1)
+}
+
+func TestFit_SkipsServerOverMemoryQuota(t *testing.T) {
+	oldDevices := device.DevicesMap
+	oldCount, oldMemory := RemoteGPUResourceCount, RemoteGPUResourceMemory
+	t.Cleanup(func() {
+		device.DevicesMap = oldDevices
+		RemoteGPUResourceCount, RemoteGPUResourceMemory = oldCount, oldMemory
+	})
+	cfg := testConfig()
+	RemoteGPUResourceCount, RemoteGPUResourceMemory = cfg.ResourceCountName, cfg.ResourceMemoryName
+	dev := &RemoteGPUDevices{pool: newPool(cfg.DefaultPort)}
+	device.DevicesMap = map[string]device.Devices{RemoteGPUCommonWord: dev}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: "remote-server-choice"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{requestingContainer("worker", 1, 0)}},
+	}
+	quota := &corev1.ResourceQuota{
+		ObjectMeta: metav1.ObjectMeta{Name: "memory", Namespace: pod.Namespace},
+		Spec: corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{
+			corev1.ResourceName("requests." + RemoteGPUResourceMemory): resource.MustParse("40000"),
+		}},
+	}
+	qm := device.NewQuotaManager()
+	qm.AddQuota(quota)
+	t.Cleanup(func() {
+		qm.DelQuota(quota)
+		delete(qm.Quotas, pod.Namespace)
+	})
+
+	devices := []*device.DeviceUsage{card("gpu-a", "GPU-1", 80000), card("gpu-b", "GPU-2", 40000)}
+	devices[0].Count = 4
+	registerFitDevices(dev, devices)
+	req, err := dev.GenerateResourceRequests(&pod.Spec.Containers[0])
+	assert.NilError(t, err)
+	fit, allocated, reason := dev.Fit(devices, req, pod, nil, nil)
+	assert.Assert(t, fit, "expected gpu-b to fit: %s", reason)
+	got := allocated[RemoteGPUCommonWord]
+	assert.Equal(t, len(got), 1)
+	assert.Equal(t, got[0].UUID, devices[1].ID)
+	assert.Equal(t, got[0].Usedmem, int64(40000))
+	// A completed init container frees its share but pins the endpoint.
+	pinned := pod.DeepCopy()
+	pinned.Spec.InitContainers = []corev1.Container{requestingContainer("setup", 1, 2000)}
+	prior := device.PodDevices{RemoteGPUCommonWord: {{{UUID: devices[0].ID, Type: RemoteGPUCommonWord, Usedmem: 2000}}}}
+	fit, allocated, reason = dev.Fit(devices, req, pinned, nil, &prior)
+	assert.Assert(t, !fit && len(allocated) == 0, "must not switch servers: %v", allocated)
+	assert.Assert(t, strings.Contains(reason, common.ResourceQuotaNotFit), "reason: %s", reason)
+
+	// Neither server can satisfy the reduced quota.
+	lower := quota.DeepCopy()
+	lower.Spec.Hard[corev1.ResourceName("requests."+RemoteGPUResourceMemory)] = resource.MustParse("39999")
+	qm.UpdateQuota(quota, lower)
+	fit, allocated, reason = dev.Fit(devices, req, pod, nil, nil)
+	assert.Assert(t, !fit && len(allocated) == 0)
+	assert.Equal(t, common.ParseReason(reason)[common.ResourceQuotaNotFit], 2)
+	assert.Equal(t, (*qm.GetResourceQuota()[pod.Namespace])[RemoteGPUResourceMemory].Used, int64(0))
+}
+
+func mutexPod(uid string) *corev1.Pod {
+	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: uid, UID: types.UID(uid),
+		Annotations: map[string]string{util.GPUSchedulerPolicyAnnotationKey: util.GPUSchedulerPolicyMutex.String()},
+	}}
+}
+
+// A mutex pod only gets cards that no other pod uses, as on the local
+// backends, even when it asks for a memory share.
+func TestFit_MutexSkipsCardsOtherPodsUse(t *testing.T) {
+	stubFleet(t, []corev1.Node{lupineNode("gpu-a", "10.0.0.5", "", []*device.DeviceInfo{gpu("GPU-1", 40000), gpu("GPU-2", 40000)})},
+		[]corev1.Pod{holderPod("uid-a", "gpu-a/GPU-1", 20000, 0)}, nil)
+	dev := InitRemoteGPUDevice(testConfig())
+	dev.pool.snapshot(context.Background())
+	devices := []*device.DeviceUsage{shareCard("gpu-a", "GPU-1", 40000, 10), shareCard("gpu-a", "GPU-2", 40000, 10)}
+
+	fit, allocated, reason := dev.Fit(devices, request(1, 5000), mutexPod("uid-b"), nil, nil)
+	assert.Equal(t, fit, true, reason)
+	assert.Equal(t, allocated[RemoteGPUCommonWord][0].UUID, "gpu-a/GPU-2")
+
+	fit, allocated, reason = dev.Fit(devices, request(1, 5000), &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "c", UID: "uid-c"}}, nil, nil)
+	assert.Equal(t, fit, true, reason)
+	assert.Equal(t, allocated[RemoteGPUCommonWord][0].UUID, "gpu-a/GPU-1", "without mutex the pod still shares the used card")
+}
+
+func TestFit_MutexRefusesTheOnlyUsedCard(t *testing.T) {
+	stubFleet(t, []corev1.Node{lupineNode("gpu-a", "10.0.0.5", "", []*device.DeviceInfo{gpu("GPU-1", 40000)})},
+		[]corev1.Pod{holderPod("uid-a", "gpu-a/GPU-1", 20000, 0)}, nil)
+	dev := InitRemoteGPUDevice(testConfig())
+	dev.pool.snapshot(context.Background())
+	devices := []*device.DeviceUsage{shareCard("gpu-a", "GPU-1", 40000, 10)}
+
+	fit, _, reason := dev.Fit(devices, request(1, 5000), mutexPod("uid-b"), nil, nil)
+	assert.Equal(t, fit, false)
+	assert.Equal(t, common.ParseReason(reason)[common.ExclusiveDeviceAllocateConflict], 1, reason)
+}
+
+// The pod's own earlier containers are not other users: on a server with one
+// card, a later container of a mutex pod stays on the card its pod holds.
+func TestFit_MutexPodSharesItsOwnCard(t *testing.T) {
+	stubFleet(t, []corev1.Node{lupineNode("gpu-a", "10.0.0.5", "", []*device.DeviceInfo{gpu("GPU-1", 40000)})}, nil, nil)
+	dev := InitRemoteGPUDevice(testConfig())
+	dev.pool.snapshot(context.Background())
+	devices := []*device.DeviceUsage{shareCard("gpu-a", "GPU-1", 40000, 10)}
+	pod := mutexPod("uid-b")
+	pod.Spec.Containers = []corev1.Container{requestingContainer("first", 1, 5000), requestingContainer("second", 1, 5000)}
+
+	fit, first, reason := dev.Fit(devices, request(1, 5000), pod, nil, nil)
+	assert.Equal(t, fit, true, reason)
+	assert.Equal(t, first[RemoteGPUCommonWord][0].UUID, "gpu-a/GPU-1")
+	devices[0].Used = 1
+	devices[0].Usedmem = 5000
+	allocated := &device.PodDevices{RemoteGPUCommonWord: device.PodSingleDevice{first[RemoteGPUCommonWord]}}
+
+	fit, second, reason := dev.Fit(devices, request(1, 5000), pod, nil, allocated)
+	assert.Equal(t, fit, true, reason)
+	assert.Equal(t, second[RemoteGPUCommonWord][0].UUID, "gpu-a/GPU-1")
 }

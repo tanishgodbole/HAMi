@@ -18,6 +18,7 @@ package policy
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -36,12 +37,30 @@ type NodeScore struct {
 	Node    *corev1.Node
 	Devices device.PodDevices
 	// Score recode every node all device user/allocate score
-	Score float32
+	Score     float32
+	Breakdown ScoreBreakdown
+}
+
+// ScoreBreakdown holds the signed value each term actually added to Score. Their Sum is Score.
+type ScoreBreakdown struct {
+	Usage           float32
+	Device          float32
+	NodeAffinity    float32
+	RackBoost       float32
+	TaintToleration float32
+	Topology        float32
+}
+
+func (sb ScoreBreakdown) Sum() float32 {
+	return sb.Usage + sb.Device + sb.NodeAffinity + sb.RackBoost + sb.TaintToleration + sb.Topology
 }
 
 type NodeScoreList struct {
 	NodeList []*NodeScore
 	Policy   string
+	// SuperpodTotal is the task's pod count that the superpod filter admitted,
+	// zero when the pod is not a superpod task.
+	SuperpodTotal int64
 }
 
 func (l NodeScoreList) Len() int {
@@ -118,6 +137,9 @@ func (ns *NodeScore) OverrideScore(previous []*device.DeviceUsage, policy string
 	devScore := float32(0)
 	scorePolicy := nodeScorePolicy(policy)
 	for idx, val := range ns.Devices {
+		if !slices.ContainsFunc(val, func(container device.ContainerDevices) bool { return len(container) > 0 }) {
+			continue
+		}
 		dev, ok := device.GetDevices()[idx]
 		if !ok || dev == nil {
 			klog.V(4).Infof("Skip scoring for device type %s: not registered", idx)
@@ -142,6 +164,7 @@ func (ns *NodeScore) OverrideScore(previous []*device.DeviceUsage, policy string
 		devScore += score
 	}
 	ns.Score += devScore
+	ns.Breakdown.Device += devScore
 	klog.V(2).Infof("node %s default score is %f, computer override score is %f", ns.NodeID, ns.Score-devScore, ns.Score)
 }
 
@@ -156,27 +179,35 @@ func (ns *NodeScore) SnapshotDevice(devices DeviceUsageList) []*device.DeviceUsa
 
 func (ns *NodeScore) ComputeDefaultScore(devices DeviceUsageList) {
 	used, usedCore, usedMem := int64(0), int64(0), int64(0)
-	for _, device := range devices.DeviceLists {
-		used += device.Device.Used
-		usedCore += device.Device.Usedcores
-		usedMem += device.Device.Usedmem
+	for _, ds := range devices.DeviceLists {
+		used += ds.Device.Used
+		usedCore += device.CoreCount(ds.Device.DeviceVendor, ds.Device.Usedcores)
+		usedMem += ds.Device.Usedmem
 	}
 	klog.V(2).Infof("node %s used %d, usedCore %d, usedMem %d,", ns.NodeID, used, usedCore, usedMem)
 
 	total, totalCore, totalMem := int64(0), int64(0), int64(0)
 	for _, deviceLists := range devices.DeviceLists {
 		total += deviceLists.Device.Count
-		totalCore += deviceLists.Device.Totalcore
+		totalCore += device.CoreCount(deviceLists.Device.DeviceVendor, deviceLists.Device.Totalcore)
 		totalMem += deviceLists.Device.Totalmem
 	}
-	if total == 0 || totalCore == 0 || totalMem == 0 {
+	if total == 0 || totalCore == 0 {
 		ns.Score = 0
+		ns.Breakdown.Usage = ns.Score
 		return
 	}
 	useScore := float32(used) / float32(total)
 	coreScore := float32(usedCore) / float32(totalCore)
-	memScore := float32(usedMem) / float32(totalMem)
+	// Some backends (AWS Neuron) do not report device memory. Leave the
+	// memory term out instead of zeroing the whole score, so slot and core
+	// usage still rank the node.
+	memScore := float32(0)
+	if totalMem > 0 {
+		memScore = float32(usedMem) / float32(totalMem)
+	}
 	ns.Score = float32(util.Weight) * (useScore + coreScore + memScore)
+	ns.Breakdown.Usage = ns.Score
 	klog.V(2).Infof("node %s computer default score is %f", ns.NodeID, ns.Score)
 }
 
@@ -255,6 +286,7 @@ func (ns *NodeScore) AddNodeAffinityScore(pref *PreferredNodeAffinity, policy st
 		bonus = -bonus
 	}
 	ns.Score += bonus
+	ns.Breakdown.NodeAffinity += bonus
 	klog.V(2).Infof("node %s affinity matched %d/%d, bonus %f, score %f", ns.NodeID, matched, pref.totalWeight, bonus, ns.Score)
 }
 
@@ -314,5 +346,6 @@ func (ns *NodeScore) AddTaintTolerationScore(count, maxCount int, policy string,
 		penalty = -penalty
 	}
 	ns.Score -= penalty
+	ns.Breakdown.TaintToleration -= penalty
 	klog.V(2).Infof("node %s untolerated PreferNoSchedule taints %d/%d, penalty %f, score %f", ns.NodeID, count, maxCount, penalty, ns.Score)
 }

@@ -17,7 +17,6 @@ limitations under the License.
 package kunlun
 
 import (
-	"errors"
 	"fmt"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
@@ -70,18 +69,40 @@ func (dev *KunlunVDevices) trimMemory(m int64) int64 {
 	return KunlunMaxMemory
 }
 
+// checkVXPUMemory refuses more memory than a whole XPU has, which trimMemory
+// would silently round down.
+func checkVXPUMemory(resourceName string, memnums int64) error {
+	if memnums > KunlunMaxMemory {
+		return fmt.Errorf("%s request %d is larger than a whole XPU (%d); the value is in MB, not bytes", resourceName, memnums, KunlunMaxMemory)
+	}
+	return nil
+}
+
 func (dev *KunlunVDevices) CommonWord() string {
 	return XPUDevice
 }
 
 func (dev *KunlunVDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod) (bool, error) {
-	_, ok := ctr.Resources.Limits[corev1.ResourceName(KunlunResourceVCount)]
+	count, ok := ctr.Resources.Limits[corev1.ResourceName(KunlunResourceVCount)]
 	if !ok {
 		return false, nil
 	}
+	// Other malformed counts are rejected when the request is read.
+	if n, isInt := count.AsInt64(); isInt && n > 0 {
+		if err := checkXPUCount(KunlunResourceVCount, n); err != nil {
+			return true, fmt.Errorf("container %q: %w", ctr.Name, err)
+		}
+	}
 	memory, ok := ctr.Resources.Limits[corev1.ResourceName(KunlunResourceVMemory)]
 	if ok {
-		trimMem := dev.trimMemory(memory.Value())
+		memnums, isInt := memory.AsInt64()
+		if !isInt || memnums < 0 {
+			return true, fmt.Errorf("container %q: %s request %s is not a non-negative integer", ctr.Name, KunlunResourceVMemory, memory.String())
+		}
+		if err := checkVXPUMemory(KunlunResourceVMemory, memnums); err != nil {
+			return true, fmt.Errorf("container %q: %w", ctr.Name, err)
+		}
+		trimMem := dev.trimMemory(memnums)
 		ctr.Resources.Limits[corev1.ResourceName(KunlunResourceVMemory)] = resource.MustParse(fmt.Sprint(trimMem))
 		if ctr.Resources.Requests == nil {
 			ctr.Resources.Requests = corev1.ResourceList{}
@@ -115,7 +136,7 @@ func (dev *KunlunVDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo, 
 	}
 	if len(nodeDevices) == 0 {
 		klog.InfoS("no gpu device found", "node", n.Name, "device annotation", anno)
-		return []*device.DeviceInfo{}, errors.New("no device found on node")
+		return []*device.DeviceInfo{}, nil
 	}
 	return nodeDevices, nil
 }
@@ -173,17 +194,27 @@ func (dev *KunlunVDevices) GenerateResourceRequests(ctr *corev1.Container) (devi
 				klog.ErrorS(nil, "kunlun vdevice count request is out of range", "container", ctr.Name, "request", n)
 				return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "kunlun", Reason: fmt.Sprintf("device count %d is out of range", n)}
 			}
+			if err := checkXPUCount(KunlunResourceVCount, n); err != nil {
+				klog.ErrorS(err, "kunlun vdevice count request is not supported", "container", ctr.Name, "request", n)
+				return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "kunlun", Reason: err.Error()}
+			}
 			memnum := 0
 			mem, ok := ctr.Resources.Limits[xpuResourceMem]
 			if !ok {
 				mem, ok = ctr.Resources.Requests[xpuResourceMem]
 			}
 			if ok {
-				memnums, ok := mem.AsInt64()
-				if ok {
-					m := dev.trimMemory(memnums)
-					memnum = int(m)
+				memnums, isInt := mem.AsInt64()
+				if !isInt || memnums < 0 {
+					klog.ErrorS(nil, "kunlun vdevice memory request is not a non-negative integer", "container", ctr.Name, "request", mem.String())
+					return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "kunlun", Reason: fmt.Sprintf("memory request %s is not a non-negative integer", mem.String())}
 				}
+				if err := checkVXPUMemory(KunlunResourceVMemory, memnums); err != nil {
+					klog.ErrorS(err, "kunlun vdevice memory request is too large", "container", ctr.Name)
+					return device.ContainerDeviceRequest{}, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "kunlun", Reason: err.Error()}
+				}
+				m := dev.trimMemory(memnums)
+				memnum = int(m)
 			}
 			cores := memnum * 100 / KunlunMaxMemory
 			mempnum := 0
@@ -257,17 +288,46 @@ func (dev *KunlunVDevices) Fit(devices []*device.DeviceUsage, request device.Con
 	}
 	alloc := graghSelect(devices, request, fitFn)
 	if len(alloc) == 0 {
-		if isMutex {
-			for _, dev := range devices {
-				if dev.Used > 0 && FitVXPU(dev, request) {
-					reason[common.ExclusiveDeviceAllocateConflict]++
-					klog.V(5).InfoS(common.ExclusiveDeviceAllocateConflict, "pod", klog.KObj(pod), "device", dev.ID, "used", dev.Used)
-				}
+		eligible := 0
+		failures := make(map[string]int)
+		for _, d := range devices {
+			if _, bad := uuidMismatches[d.ID]; bad {
+				continue
 			}
+			if base(d, request) {
+				eligible++
+				continue
+			}
+			if !d.Health {
+				failures[common.CardNotHealth]++
+				klog.V(5).InfoS(common.CardNotHealth, "pod", klog.KObj(pod), "device", d.ID, "health", d.Health)
+				continue
+			}
+			if isMutex && d.Used > 0 {
+				failures[common.ExclusiveDeviceAllocateConflict]++
+				klog.V(5).InfoS(common.ExclusiveDeviceAllocateConflict, "pod", klog.KObj(pod), "device", d.ID, "used", d.Used)
+				continue
+			}
+			if request.Memreq+d.Usedmem > d.Totalmem {
+				failures[common.CardInsufficientMemory]++
+				klog.V(5).InfoS(common.CardInsufficientMemory, "pod", klog.KObj(pod), "device", d.ID, "device total memory", d.Totalmem, "device used memory", d.Usedmem, "request memory", request.Memreq)
+				continue
+			}
+			// A used card only accepts slices of the memory size already on it.
+			failures[common.CardMemoryProfileMismatch]++
+			klog.V(5).InfoS(common.CardMemoryProfileMismatch, "pod", klog.KObj(pod), "device", d.ID, "device used memory", d.Usedmem, "device used", d.Used, "request memory", request.Memreq)
 		}
-		uuidMismatch := len(uuidMismatches)
-		if len(reason) == 0 && uuidMismatch > 0 {
+		if uuidMismatch := len(uuidMismatches); uuidMismatch > 0 {
 			reason[common.CardUUIDMismatch] += uuidMismatch
+		}
+		if eligible >= int(request.Nums) {
+			// Enough cards fit on their own, so the failure is the topology.
+			reason[common.NumaNotFit]++
+			klog.V(5).InfoS(common.NumaNotFit, "pod", klog.KObj(pod), "device", devices, "request nums", request.Nums)
+		} else {
+			for r, n := range failures {
+				reason[r] += n
+			}
 		}
 		if len(reason) == 0 {
 			reason[common.NumaNotFit]++

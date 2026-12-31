@@ -44,26 +44,15 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	sConfig := &config.Config{
-		NvidiaConfig: nvidia.NvidiaConfig{
-			ResourceCountName:            "hami.io/gpu",
-			ResourceMemoryName:           "hami.io/gpumem",
-			ResourceMemoryPercentageName: "hami.io/gpumem-percentage",
-			ResourceCoreName:             "hami.io/gpucores",
-			DefaultMemory:                0,
-			DefaultCores:                 0,
-			DefaultGPUNum:                1,
-		},
-	}
-
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := config.InitDevicesWithConfig(defaultTestDeviceConfig()); err != nil {
 		klog.Fatalf("Failed to initialize devices with config: %v", err)
 	}
 	m.Run()
 }
 
 func TestAWSNeuronWholeDeviceNodeQuota(t *testing.T) {
-	if err := config.InitDevicesWithConfig(&config.Config{AWSNeuronConfig: awsneuron.AWSNeuronConfig{
+	resetQuotaManager(t)
+	if err := initTestDevices(t, &config.Config{AWSNeuronConfig: awsneuron.AWSNeuronConfig{
 		ResourceCountName: "aws.amazon.com/neuron",
 		ResourceCoreName:  "aws.amazon.com/neuroncore",
 	}}); err != nil {
@@ -4186,6 +4175,80 @@ func TestCalcScoreRecordsNodeInsufficientDeviceReason(t *testing.T) {
 	}
 }
 
+// A pod with no huawei.com/vnpu-mode annotation reaches Fit on a template node,
+// which cannot give each of two NPUs a partial template.
+func TestCalcScoreRecordsAscendMultiDeviceTemplateRejection(t *testing.T) {
+	fs := flag.NewFlagSet("ascend-multi-device-template", flag.ContinueOnError)
+	ascend.ParseConfig(fs)
+	assert.NilError(t, fs.Parse([]string{"--enable-ascend=true"}))
+	t.Cleanup(func() {
+		restore := flag.NewFlagSet("ascend-multi-device-template-restore", flag.ContinueOnError)
+		ascend.ParseConfig(restore)
+		_ = restore.Parse([]string{"--enable-ascend=false"})
+	})
+	assert.NilError(t, initTestDevices(t, &config.Config{VNPUs: ascend.VNPUs{Configs: []ascend.VNPUConfig{{
+		CommonWord:         "Ascend910B4",
+		ChipName:           "910B4",
+		ResourceName:       "huawei.com/Ascend910B4",
+		ResourceMemoryName: "huawei.com/Ascend910B4-memory",
+		MemoryAllocatable:  32768,
+		MemoryCapacity:     32768,
+		AICore:             20,
+		Templates: []ascend.Template{
+			{Name: "vir05_1c_8g", Memory: 8192, AICore: 5},
+			{Name: "vir10_3c_16g", Memory: 16384, AICore: 10},
+		},
+	}}}}))
+
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node1"}}
+	nodes := map[string]*NodeUsage{
+		"node1": {
+			Node:     node,
+			NodeInfo: &device.NodeInfo{ID: node.Name, Node: node},
+			Devices: policy.DeviceUsageList{
+				Policy: util.GPUSchedulerPolicyBinpack.String(),
+				DeviceLists: []*policy.DeviceListsScore{
+					{Device: &device.DeviceUsage{
+						ID: "npu-0", Index: 0, Type: "Ascend910B4", Health: true,
+						Count: 7, Totalcore: 100, Totalmem: 32768,
+					}},
+					{Device: &device.DeviceUsage{
+						ID: "npu-1", Index: 1, Type: "Ascend910B4", Health: true,
+						Count: 7, Totalcore: 100, Totalmem: 32768,
+					}},
+				},
+			},
+		},
+	}
+	requests := device.PodDeviceRequests{
+		{
+			"Ascend910B4": device.ContainerDeviceRequest{Nums: 2, Type: "Ascend910B4", Memreq: 8192},
+		},
+	}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: "two-partial-vnpus", Namespace: "default",
+	}}
+
+	recorder := record.NewFakeRecorder(10)
+	s := &Scheduler{eventRecorder: recorder}
+	failedNodes := map[string]string{}
+
+	result, err := s.calcScoreWithOptions(&nodes, requests, pod, failedNodes, true, false)
+
+	assert.NilError(t, err)
+	assert.Equal(t, len(result.NodeList), 0)
+	assert.Equal(t, failedNodes["node1"], common.GenReason(map[string]int{common.ModeNotFit: 2}, 2))
+
+	select {
+	case event := <-recorder.Events:
+		assert.Assert(t, strings.Contains(event, EventReasonFilteringFailed), "event %q", event)
+		assert.Assert(t, strings.Contains(event, common.ModeNotFit), "event %q", event)
+		assert.Assert(t, strings.Contains(event, "node1"), "event %q", event)
+	default:
+		t.Fatalf("no %s event recorded naming %s", EventReasonFilteringFailed, common.ModeNotFit)
+	}
+}
+
 func newDeviceScoringWeightTestNodes() *map[string]*NodeUsage {
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node1"}}
 	return &map[string]*NodeUsage{
@@ -4735,7 +4798,7 @@ func Test_calcScore_AscendHamiCoreOversellConcurrency(t *testing.T) {
 			}},
 		},
 	}
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := initTestDevices(t, sConfig); err != nil {
 		t.Fatalf("failed to initialize devices: %v", err)
 	}
 	if _, ok := device.GetDevices()["Ascend910B3"]; !ok {
@@ -4948,7 +5011,7 @@ func Test_calcScore_AllocationRowsStayInLockstep(t *testing.T) {
 			},
 		},
 	}
-	if err := config.InitDevicesWithConfig(sConfig); err != nil {
+	if err := initTestDevices(t, sConfig); err != nil {
 		t.Fatalf("failed to initialize devices: %v", err)
 	}
 
@@ -5067,4 +5130,44 @@ func TestBinpackPacksSmallerCardOnMixedCapacityNode(t *testing.T) {
 	assert.Equal(t, len(containers[0]), 1)
 	assert.Equal(t, containers[0][0].UUID, "gpu-40g",
 		"binpack placed the pod by current usage instead of usage after placement")
+}
+
+func TestGetNodesUsageCandidateAndAll(t *testing.T) {
+	s := newBenchmarkScheduler(2, 1, 2)
+	task := newBenchmarkPod(0)
+	candidates := []string{"node-0"}
+	selected, _, failed, err := s.getNodesUsage(&candidates, task)
+	assert.NilError(t, err)
+	assert.Equal(t, len(failed), 0)
+	assert.Equal(t, len(*selected), 1)
+	assert.Equal(t, (*selected)["node-0"].Devices.DeviceLists[0].Device.Used, int64(1))
+
+	_, all, _, err := s.getNodesUsage(nil, task)
+	assert.NilError(t, err)
+	assert.Equal(t, len(*all), 2)
+	assert.Equal(t, (*all)["node-0"].Devices.DeviceLists[0].Device.Used, int64(1))
+	assert.Equal(t, (*all)["node-1"].Devices.DeviceLists[0].Device.Used, int64(1))
+
+	// Adding unrelated pods must not cause additional per-pod snapshots.
+	allocations := func() float64 {
+		return testing.AllocsPerRun(5, func() {
+			_, _, _, err := s.getNodesUsage(&candidates, task)
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	before := allocations()
+	for i := range 1000 {
+		id := "unrelated-" + strconv.Itoa(i)
+		s.podManager.AddPod(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Name: id, UID: types.UID(id),
+		}}, "node-1", device.PodDevices{nvidia.NvidiaGPUDevice: {{{
+			UUID: "node-1-gpu-0", Type: nvidia.NvidiaGPUDevice, Usedmem: 1,
+		}}}})
+	}
+	after := allocations()
+	if after > before+20 {
+		t.Fatalf("unrelated pods increased candidate allocations: before %.0f, after %.0f", before, after)
+	}
 }

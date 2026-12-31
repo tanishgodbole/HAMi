@@ -203,7 +203,7 @@ These come from `cmd/vGPUmonitor/metrics.go` and should be treated separately:
 - `hami_host_gpu_memory_used_bytes` — physical GPU memory usage
 - `hami_host_gpu_utilization_ratio` — physical GPU core utilization (0-100)
 - `hami_host_gpu_memory_controller_utilization_ratio` — GPU memory controller utilization
-- `hami_host_gpu_unknown_process_count` — current count (Gauge) of distinct compute/graphics processes not matched to a container allocated that GPU by HAMi. Opt-in: `HAMI_MONITOR_UNKNOWN_PROCESSES=true` and `devicePlugin.hostPID=true`. Known MIG/MPS/remote modes are skipped; failed supported-device inventories omit the sample and set `hami_vgpumonitor_collect_success` to 0. Unknown does not imply unauthorized use.
+- `hami_host_gpu_unknown_process_count` — current count (Gauge) of distinct compute/graphics processes not matched to a container allocated that GPU by HAMi. Opt-in: `HAMI_MONITOR_UNKNOWN_PROCESSES=true` and `devicePlugin.hostPID=true`. Known MIG/MPS/remote modes and cgroup mps-v3 are skipped (cgroup time-slicing is counted like hami-core); failed supported-device inventories omit the sample and set `hami_vgpumonitor_collect_success` to 0. Unknown does not imply unauthorized use.
 
 **Per-container vGPU runtime metrics**
 - `hami_vgpu_memory_used_bytes` — vGPU memory usage per container
@@ -213,6 +213,7 @@ These come from `cmd/vGPUmonitor/metrics.go` and should be treated separately:
 - `hami_vgpu_memory_context_bytes` — memory context size
 - `hami_vgpu_memory_module_bytes` — memory module size
 - `hami_vgpu_memory_buffer_bytes` — memory buffer size
+- `hami_vgpu_memory_limit_refusals_total` — allocations refused by the vGPU memory limit (HAMi-core 1.3 and later)
 
 **MIG runtime identity**
 - `hami_mig_device_info` — MIG runtime identity per container
@@ -772,6 +773,7 @@ If the user asks in English, answer in English.
 | `hami_node_gpu_memory_allocated_ratio` / `nodeGPUMemoryPercentage` | Memory allocation ratio on the GPU | device |
 | `hami_node_gpu_overview` / `nodeGPUOverview` | Combined single-device overview | device |
 | `hami_node_gpu_mig_instance_info` / `nodeGPUMigInstance` | MIG/MPS sharing-mode instance information | device |
+| `hami_node_tpu_chips` | Google TPU chips of a node by `state`: `discovered` counts every chip, `eligible` the healthy chips that are not cordoned, `reserved` the chips a HAMi reservation holds | node |
 | `hami_vgpu_core_allocated_ratio` / `vGPUCoreAllocated` | GPU core share allocated to a pod on one device | pod/device |
 | `hami_vgpu_memory_allocated_bytes` / `vGPUMemoryAllocated` | GPU memory allocated to a pod on one device | pod/device |
 | `hami_resource_quota_used` / `QuotaUsed` | Namespace-level quota usage | namespace |
@@ -787,6 +789,7 @@ If the user asks in English, answer in English.
 | `hami_vgpu_memory_context_bytes` | Memory context size from vGPU monitor | runtime/container |
 | `hami_vgpu_memory_module_bytes` | Memory module size from vGPU monitor | runtime/container |
 | `hami_vgpu_memory_buffer_bytes` | Memory buffer size from vGPU monitor | runtime/container |
+| `hami_vgpu_memory_limit_refusals_total` | Allocations refused by the vGPU memory limit, from vGPU monitor (HAMi-core 1.3 and later) | runtime/container |
 | `hami_mig_device_info` / `MigInfo` | MIG runtime identity per container from vGPU monitor | runtime/container |
 | `hami_scheduler_is_leader` | 1 when this scheduler instance is the active leader, 0 otherwise | scheduler |
 | `hami_scheduler_cache_synced` | 1 when the internal node/device cache is fully synced, 0 otherwise | scheduler |

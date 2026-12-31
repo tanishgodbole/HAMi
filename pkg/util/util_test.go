@@ -590,7 +590,7 @@ func Test_IsPodInTerminatedState(t *testing.T) {
 			name: "pod in unknown state",
 			args: &corev1.Pod{
 				Status: corev1.PodStatus{
-					Phase: corev1.PodUnknown,
+					Phase: corev1.PodPhase("Unknown"),
 				},
 			},
 			want: false,
@@ -993,6 +993,46 @@ func TestEmitNodeWarningEvent(t *testing.T) {
 	})
 }
 
+func TestEmitNodeWarningEventWithContextListFailure(t *testing.T) {
+	previous := client.KubeClient
+	t.Cleanup(func() { client.KubeClient = previous })
+
+	for _, tc := range []struct {
+		name       string
+		cancel     bool
+		wantCreate bool
+	}{
+		{name: "canceled list", cancel: true},
+		{name: "ordinary list error creates warning", wantCreate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cs := fake.NewClientset()
+			client.KubeClient = cs
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			cs.PrependReactor("list", "events", func(k8stesting.Action) (bool, k8sruntime.Object, error) {
+				if tc.cancel {
+					cancel()
+					return true, nil, context.Canceled
+				}
+				return true, nil, errors.New("list failed")
+			})
+
+			EmitNodeWarningEventWithContext(ctx, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node"}}, "Test", "warning", time.Minute)
+			actions := cs.Actions()
+			wantActions := 1
+			if tc.wantCreate {
+				wantActions++
+			}
+			assert.Equal(t, len(actions), wantActions)
+			assert.Equal(t, actions[0].GetVerb(), "list")
+			if tc.wantCreate {
+				assert.Equal(t, actions[1].GetVerb(), "create")
+			}
+		})
+	}
+}
+
 func TestIsSidecarContainer(t *testing.T) {
 	always := corev1.ContainerRestartPolicyAlways
 	other := corev1.ContainerRestartPolicy("Never")
@@ -1320,6 +1360,18 @@ func TestPatchNodeStatusCapacityEmptyResources(t *testing.T) {
 	assert.NilError(t, err)
 }
 
+func TestPatchNodeStatusCapacityNilNode(t *testing.T) {
+	resList := corev1.ResourceList{
+		corev1.ResourceName("nvidia.com/gpumem"): *resource.NewQuantity(1024, resource.DecimalSI),
+	}
+
+	err := PatchNodeStatusCapacity(nil, resList)
+	assert.ErrorContains(t, err, "node is nil")
+
+	err = PatchNodeStatusCapacityWithContext(context.Background(), nil, resList)
+	assert.ErrorContains(t, err, "node is nil")
+}
+
 func TestPatchNodeStatusCapacityNilClient(t *testing.T) {
 	previousClient := client.KubeClient
 	client.KubeClient = nil
@@ -1448,4 +1500,39 @@ func TestPatchPodAnnotationsRejectsStaleUID(t *testing.T) {
 	_, forged := current.Annotations[AssignedNodeAnnotations]
 	assert.Equal(t, false, forged, "the stale patch landed on the pod that replaced the original")
 	assert.Equal(t, "untouched", current.Annotations["pre-existing"])
+}
+
+func TestPatchPodAnnotationsAndDelete(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "mig-pod",
+			Namespace: "default",
+			UID:       types.UID("pod-uid-1"),
+			Annotations: map[string]string{
+				"stale-key": "old-value",
+				"keep-key":  "keep-value",
+				"overwrite": "old",
+			},
+		},
+	}
+	fakeClient := fake.NewClientset(pod)
+	oldClient := client.KubeClient
+	client.KubeClient = fakeClient
+	t.Cleanup(func() { client.KubeClient = oldClient })
+
+	err := PatchPodAnnotationsAndDelete(
+		pod,
+		map[string]string{"new-key": "new-value", "overwrite": "new"},
+		"stale-key",
+		"overwrite",
+	)
+	assert.NilError(t, err)
+
+	updated, err := fakeClient.CoreV1().Pods("default").Get(context.TODO(), "mig-pod", metav1.GetOptions{})
+	assert.NilError(t, err)
+	_, hasStale := updated.Annotations["stale-key"]
+	assert.Equal(t, false, hasStale)
+	assert.Equal(t, "keep-value", updated.Annotations["keep-key"])
+	assert.Equal(t, "new-value", updated.Annotations["new-key"])
+	assert.Equal(t, "new", updated.Annotations["overwrite"])
 }

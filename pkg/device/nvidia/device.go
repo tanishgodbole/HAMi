@@ -66,7 +66,6 @@ const (
 	MigMode      = "mig"
 	HamiCoreMode = "hami-core"
 	MpsMode      = "mps"
-	MpsV3Mode    = "mps-v3"
 	// WholeGPUUsedCores is the cores percentage recorded in the
 	// vgpu-devices-allocated annotation when a container holds the entire GPU.
 	// Shared by the device plugin and the monitor as the "whole-GPU" marker.
@@ -145,11 +144,12 @@ type NvidiaConfig struct {
 
 // These configs can be specified for each node by using Nodeconfig.
 type NodeDefaultConfig struct {
-	MPSV3                     *MPSV3NodeConfig `yaml:"mpsv3,omitempty" json:"mpsv3,omitempty"`
-	DeviceSplitCount          *uint            `yaml:"deviceSplitCount" json:"devicesplitcount"`
-	DeviceMemoryScaling       *float64         `yaml:"deviceMemoryScaling" json:"devicememoryscaling"`
-	DeviceCoreScaling         *float64         `yaml:"deviceCoreScaling" json:"devicecorescaling"`
-	PreConfiguredDeviceMemory *int64           `yaml:"preConfiguredDeviceMemory" json:"preconfigureddevicememory"`
+	MPSV3                     *MPSV3NodeConfig  `yaml:"mpsv3,omitempty" json:"mpsv3,omitempty"`
+	Cgroup                    *CgroupNodeConfig `yaml:"cgroup,omitempty" json:"cgroup,omitempty"`
+	DeviceSplitCount          *uint             `yaml:"deviceSplitCount" json:"devicesplitcount"`
+	DeviceMemoryScaling       *float64          `yaml:"deviceMemoryScaling" json:"devicememoryscaling"`
+	DeviceCoreScaling         *float64          `yaml:"deviceCoreScaling" json:"devicecorescaling"`
+	PreConfiguredDeviceMemory *int64            `yaml:"preConfiguredDeviceMemory" json:"preconfigureddevicememory"`
 	// LogLevel is LIBCUDA_LOG_LEVEL value
 	LogLevel *LibCudaLogLevel `yaml:"libCudaLogLevel" json:"libcudaloglevel"`
 	// LimitDelivery is how containers get their limits: file (default) or env.
@@ -183,8 +183,10 @@ type NodeConfig struct {
 	Name string `json:"name"`
 	// NodeLabelSelector selects nodes by label when no entry names the node.
 	NodeLabelSelector *metav1.LabelSelector `json:"nodelabelselector,omitempty"`
-	// OperatingMode selects hami-core, mig, remote, or mps-v3. The device plugin
-	// mirrors remote mode onto the Lupine discovery label.
+	// OperatingMode selects hami-core, mig, remote, or cgroup. The device plugin
+	// mirrors remote mode onto the Lupine discovery label. cgroup has two
+	// configurations: time-slicing (no MPS, no core quota) and mps-v3 (MPS
+	// namespace caps). Neither configuration mounts libvgpu.
 	OperatingMode                string        `json:"operatingmode"`
 	Migstrategy                  string        `json:"migstrategy"`
 	FilterDevice                 *FilterDevice `json:"filterdevices"`
@@ -205,11 +207,17 @@ type DeviceConfig struct {
 	DisableCoreLimit bool
 }
 
+type topologyAnnotation struct {
+	value   string
+	present bool
+}
+
 type NvidiaGPUDevices struct {
 	config                NvidiaConfig
 	ReportedGPUNum        map[string]int64  // key: nodeName, value: reported GPU count
 	ReportedRegisterAnnos map[string]string // key: nodeName, value: last observed register annotation
-	mu                    sync.Mutex        // protects concurrent access to reported node state
+	reportedTopologyAnnos map[string]topologyAnnotation
+	mu                    sync.Mutex // protects concurrent access to reported node state
 }
 
 func InitNvidiaDevice(nvconfig NvidiaConfig) *NvidiaGPUDevices {
@@ -227,6 +235,7 @@ func InitNvidiaDevice(nvconfig NvidiaConfig) *NvidiaGPUDevices {
 		config:                nvconfig,
 		ReportedGPUNum:        make(map[string]int64),
 		ReportedRegisterAnnos: make(map[string]string),
+		reportedTopologyAnnos: make(map[string]topologyAnnotation),
 	}
 }
 
@@ -280,7 +289,7 @@ func FilterDeviceToRegister(uuid, indexStr string) bool {
 }
 
 // NodeDeleted removes the per-node health bookkeeping entries for nn from
-// ReportedGPUNum and ReportedRegisterAnnos. It must be called whenever a
+// the reported GPU count, inventory and topology annotations. It must be called whenever a
 // node is permanently removed (deletion or unrecoverable health failure) so
 // that the maps do not retain stale entries and node-name reuse starts clean.
 func (dev *NvidiaGPUDevices) NodeDeleted(nn string) {
@@ -288,6 +297,7 @@ func (dev *NvidiaGPUDevices) NodeDeleted(nn string) {
 	defer dev.mu.Unlock()
 	delete(dev.ReportedGPUNum, nn)
 	delete(dev.ReportedRegisterAnnos, nn)
+	delete(dev.reportedTopologyAnnos, nn)
 }
 
 func (dev *NvidiaGPUDevices) NodeCleanUp(nn string) error {
@@ -311,16 +321,20 @@ func (dev *NvidiaGPUDevices) CheckHealth(devType string, n *corev1.Node) (bool, 
 
 	registerAnno := n.Annotations[RegisterAnnos]
 	reportedRegisterAnno := dev.ReportedRegisterAnnos[n.Name]
+	topologyValue, topologyPresent := n.Annotations[RegisterGPUPairScore]
+	topology := topologyAnnotation{value: topologyValue, present: topologyPresent}
 
 	if current == 0 {
 		delete(dev.ReportedGPUNum, n.Name)
 		delete(dev.ReportedRegisterAnnos, n.Name)
+		delete(dev.reportedTopologyAnnos, n.Name)
 		return false, false
 	}
 
-	if reported != current || reportedRegisterAnno != registerAnno {
+	if reported != current || reportedRegisterAnno != registerAnno || dev.reportedTopologyAnnos[n.Name] != topology {
 		dev.ReportedGPUNum[n.Name] = current
 		dev.ReportedRegisterAnnos[n.Name] = registerAnno
+		dev.reportedTopologyAnnos[n.Name] = topology
 		return true, true
 	}
 
@@ -351,17 +365,13 @@ func (dev *NvidiaGPUDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo
 		klog.ErrorS(err, "failed to decode node devices", "node", n.Name, "device annotation", devEncoded)
 		return []*device.DeviceInfo{}, err
 	}
-	if len(nodedevices) == 0 {
-		klog.InfoS("no nvidia gpu device found", "node", n.Name, "device annotation", devEncoded)
-		return []*device.DeviceInfo{}, errors.New("no gpu found on node")
-	}
 	// The device plugin publishes one registration annotation whatever mode it
 	// runs in, and the remote-gpu backend reads the same annotation. Claiming a
 	// card that lupine is already serving would let this node hand the same
 	// physical GPU to a second pod.
 	local := make([]*device.DeviceInfo, 0, len(nodedevices))
 	for _, nodedevice := range nodedevices {
-		if nodedevice == nil || nodedevice.Mode == RemoteMode {
+		if nodedevice.Mode == RemoteMode {
 			continue
 		}
 		local = append(local, nodedevice)
@@ -371,17 +381,18 @@ func (dev *NvidiaGPUDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo
 			"node", n.Name, "skipped", skipped, "kept", len(local))
 	}
 	if len(local) == 0 {
-		// Zero devices rather than an error: Scheduler.register prunes a stale
-		// cache entry only on a successful empty result, and skips the pruning
-		// on error. An error would leave a node that has just switched to
-		// serving lupine still advertising its cards here.
+		// Zero devices rather than an error, whether the annotation is empty,
+		// held only null entries, or lists only lupine-served GPUs:
+		// Scheduler.register prunes a stale cache entry only on a successful
+		// empty result, and skips the pruning on error.
 		return nil, nil
 	}
 	nodedevices = local
 	for idx := range nodedevices {
 		nodedevices[idx].DeviceVendor = dev.CommonWord()
 		d := nodedevices[idx]
-		if d.Mode == MpsV3Mode {
+		compute, _ := d.CustomInfo[CgroupComputeModeKey].(string)
+		if d.Mode == CgroupMode && compute == CgroupComputeMPSV3 {
 			mode, _ := d.CustomInfo[MPSV3ComputeModeKey].(string)
 			if mode != MPSV3NamespaceCap && mode != MPSV3ServerTimeslice {
 				d.Health = false
@@ -390,7 +401,7 @@ func (dev *NvidiaGPUDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo
 		}
 	}
 	pairScores, ok := n.Annotations[RegisterGPUPairScore]
-	if !ok {
+	if !ok || pairScores == "" {
 		klog.V(5).InfoS("no topology score found", "node", n.Name)
 	} else {
 		devicePairScores, err := device.DecodePairScores(pairScores)
@@ -412,8 +423,9 @@ func (dev *NvidiaGPUDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo
 			}
 		}
 	}
-	devDecoded := device.EncodeNodeDevices(nodedevices)
-	klog.V(5).InfoS("nodes device information", "node", n.Name, "nodedevices", devDecoded)
+	if klog.V(5).Enabled() {
+		klog.InfoS("nodes device information", "node", n.Name, "nodedevices", device.EncodeNodeDevices(nodedevices))
+	}
 	return nodedevices, nil
 }
 
@@ -455,13 +467,15 @@ func (dev *NvidiaGPUDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Po
 		hasResource = true
 	}
 
-	if hasResource && requestsMPSV3(p.Annotations) {
+	if hasResource && requestsCgroupBackend(p.Annotations) {
 		if err := ValidateMPSV3Environment(ctr); err != nil {
 			return false, err
 		}
 	}
 
-	if hasResource {
+	// A count of 0 asks for no GPU, so the pod may land on a node without the
+	// GPU runtime; leave its runtime class alone.
+	if hasResource && dev.requestsGPU(ctr) {
 		// Set runtime class name if it is not set by user and the runtime class name is configured
 		if p.Spec.RuntimeClassName == nil && dev.config.RuntimeClassName != "" {
 			p.Spec.RuntimeClassName = &dev.config.RuntimeClassName
@@ -560,7 +574,8 @@ func (dev *NvidiaGPUDevices) defaultExclusiveCoreIfNeeded(ctr *corev1.Container)
 	}
 
 	countName := corev1.ResourceName(dev.config.ResourceCountName)
-	if countName == "" || !resourcePresent(ctr, countName) {
+	count, present := resourceQuantity(ctr, countName)
+	if !present || count.IsZero() {
 		return false
 	}
 
@@ -573,10 +588,10 @@ func (dev *NvidiaGPUDevices) defaultExclusiveCoreIfNeeded(ctr *corev1.Container)
 	if qty, ok := resourceQuantity(ctr, corev1.ResourceName(dev.config.ResourceMemoryPercentageName)); ok {
 		pct, valid := qty.AsInt64()
 		exclusive = valid && pct == 100
-	} else if dev.config.ResourceMemoryName == "" {
-		exclusive = true
-	} else if _, ok := resourceQuantity(ctr, corev1.ResourceName(dev.config.ResourceMemoryName)); !ok {
-		exclusive = true
+	} else if dev.config.DefaultMemory == 0 {
+		// With a default memory the container gets that amount, not the whole GPU.
+		_, ok := resourceQuantity(ctr, corev1.ResourceName(dev.config.ResourceMemoryName))
+		exclusive = !ok
 	}
 
 	if !exclusive {
@@ -599,6 +614,12 @@ func resourceQuantity(ctr *corev1.Container, name corev1.ResourceName) (resource
 	}
 	qty, ok := ctr.Resources.Requests[name]
 	return qty, ok
+}
+
+// requestsGPU reports whether the container's GPU count is above zero.
+func (dev *NvidiaGPUDevices) requestsGPU(ctr *corev1.Container) bool {
+	count, present := resourceQuantity(ctr, corev1.ResourceName(dev.config.ResourceCountName))
+	return present && count.Sign() > 0
 }
 
 func resourcePresent(ctr *corev1.Container, name corev1.ResourceName) bool {
@@ -983,6 +1004,11 @@ func fitQuotaForDevices(pod *corev1.Pod, devs device.ContainerDevices, allocated
 	return true
 }
 
+// CordonedDevices returns devices excluded from placement on this node.
+func (nv *NvidiaGPUDevices) CordonedDevices(annotations map[string]string) map[string]struct{} {
+	return common.CordonedDevices(annotations)
+}
+
 func (nv *NvidiaGPUDevices) Fit(devices []*device.DeviceUsage, request device.ContainerDeviceRequest, pod *corev1.Pod, nodeInfo *device.NodeInfo, allocated *device.PodDevices) (bool, map[string]device.ContainerDevices, string) {
 	fit, result, reason := nv.fit(devices, request, pod, nodeInfo, allocated)
 	if fit || request.Nums < 2 || util.PolicyContains(util.GetGPUSchedulerPolicyByPod(device.GPUSchedulerPolicy, pod), util.GPUSchedulerPolicyTopology) {
@@ -995,18 +1021,21 @@ func (nv *NvidiaGPUDevices) Fit(devices []*device.DeviceUsage, request device.Co
 	groups := make(map[limits][]*device.DeviceUsage)
 	var order []limits
 	for _, dev := range slices.Backward(devices) {
-		if dev.Mode != MpsV3Mode {
+		if dev.Mode != CgroupMode {
 			continue
 		}
-		cores, ok := mpsV3Fits(pod, dev, request.Nums, nil, request.Coresreq, allocated)
-		if !ok {
-			continue
+		key := limits{memory: request.Memreq}
+		if UsesMPSV3Compute(dev) {
+			cores, ok := mpsV3Fits(pod, dev, request.Nums, nil, request.Coresreq, allocated)
+			if !ok {
+				continue
+			}
+			set, err := mpsV3ExistingGPUSet(dev, allocated)
+			if err != nil {
+				continue
+			}
+			key.cores, key.set = cores, strings.Join(set, ",")
 		}
-		set, err := mpsV3ExistingGPUSet(dev, allocated)
-		if err != nil {
-			continue
-		}
-		key := limits{memory: request.Memreq, cores: cores, set: strings.Join(set, ",")}
 		if request.Memreq == 0 && request.MemPercentagereq != 101 {
 			key.memory = dev.Totalmem * request.MemPercentagereq / 100
 		}
@@ -1034,6 +1063,8 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 	k := request
 	originReq := k.Nums
 	prevnuma := -1
+	numaPartialCount := 0
+	usableCount := 0
 	klog.InfoS("Allocating device for container request", "pod", klog.KObj(pod), "card request", k)
 	var tmpDevs map[string]device.ContainerDevices
 	tmpDevs = make(map[string]device.ContainerDevices)
@@ -1050,7 +1081,7 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 	isMutex := util.PolicyContains(gpuPolicy, util.GPUSchedulerPolicyMutex)
 	var cordoned map[string]struct{}
 	if nodeInfo != nil && nodeInfo.Node != nil {
-		cordoned = common.CordonedDevices(nodeInfo.Node.Annotations)
+		cordoned = nv.CordonedDevices(nodeInfo.Node.Annotations)
 	}
 	var idle map[string]bool
 	if needTopology && request.Nums > 1 {
@@ -1089,7 +1120,7 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 		}
 		if numa && !needTopology && prevnuma != dev.Numa {
 			if k.Nums != originReq {
-				reason[common.NumaNotFit] += len(tmpDevs[k.Type])
+				numaPartialCount += len(tmpDevs[k.Type])
 				klog.V(5).InfoS(common.NumaNotFit, "pod", klog.KObj(pod), "device", dev.ID, "k.nums", k.Nums, "numa", numa, "prevnuma", prevnuma, "device numa", dev.Numa)
 			}
 			k.Nums = originReq
@@ -1101,18 +1132,10 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 			klog.V(5).InfoS(common.CardUUIDMismatch, "pod", klog.KObj(pod), "device", dev.ID, "current device info is:", *dev)
 			continue
 		}
-		selected := tmpDevs[k.Type]
-		if needTopology {
-			selected = nil
-		}
-		coresreq, mpsFits := mpsV3Fits(pod, dev, originReq, selected, k.Coresreq, allocated)
-		if !mpsFits {
+		if !mpsV3ModeFitsCard(pod, dev) {
 			reason[common.CardMPSV3Incompatible]++
 			continue
 		}
-		klog.V(4).InfoS("scoring pod", "pod", klog.KObj(pod), "device", dev.ID, "Memreq", k.Memreq, "MemPercentagereq", k.MemPercentagereq, "Coresreq", coresreq, "Nums", k.Nums, "device index", i)
-
-		memreq := int64(0)
 		if dev.Count <= dev.Used {
 			reason[common.CardTimeSlicingExhausted]++
 			klog.V(5).InfoS(common.CardTimeSlicingExhausted, "pod", klog.KObj(pod), "device", dev.ID, "count", dev.Count, "used", dev.Used)
@@ -1123,6 +1146,26 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 			klog.V(5).InfoS(common.ExclusiveDeviceAllocateConflict, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "used", dev.Used)
 			continue
 		}
+		selected := tmpDevs[k.Type]
+		if needTopology {
+			selected = nil
+		}
+		coresreq, mpsFits := mpsV3Fits(pod, dev, originReq, selected, k.Coresreq, allocated)
+		if !mpsFits {
+			reason[common.CardMPSV3Incompatible]++
+			continue
+		}
+		// cgroup time-slicing has no core quota. Pods share the GPU through
+		// CUDA's own scheduler, so a gpucores request must not reserve or
+		// exhaust the card. The mps-v3 configuration keeps the core charge.
+		if dev.Mode == CgroupMode && !UsesMPSV3Compute(dev) {
+			coresreq = 0
+		}
+		if klogV := klog.V(4); klogV.Enabled() {
+			klogV.InfoS("scoring pod", "pod", klog.KObj(pod), "device", dev.ID, "Memreq", k.Memreq, "MemPercentagereq", k.MemPercentagereq, "Coresreq", coresreq, "Nums", k.Nums, "device index", i)
+		}
+
+		memreq := int64(0)
 		if coresreq > 100 || coresreq < 0 {
 			klog.ErrorS(nil, "core limit out of range (must be 0-100)", "pod", klog.KObj(pod), "device", dev.ID, "coresreq", coresreq)
 			reason[common.CardInsufficientCore]++
@@ -1138,10 +1181,16 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 		// A MIG slice is booked and charged its profile's capacity, not the raw request, so resolve
 		// the profile before the quota check and keep it on the tentative slice.
 		usedmem, usedcores := memreq, coresreq
-		if dev.Mode == MpsV3Mode && len(selected) > 0 {
+		// The cgroup backend applies one hard memory limit per container, and
+		// mps-v3 also applies one core share, so every selected GPU must match.
+		if dev.Mode == CgroupMode && len(selected) > 0 {
 			first := selected[0]
 			if first.Usedmem != usedmem || first.Usedcores != usedcores {
-				reason[common.CardMPSV3Incompatible]++
+				if UsesMPSV3Compute(dev) {
+					reason[common.CardMPSV3Incompatible]++
+				} else {
+					reason[common.CardCgroupMemoryMismatch]++
+				}
 				continue
 			}
 		}
@@ -1153,6 +1202,9 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 				continue
 			}
 			usedmem, usedcores = profile.MemoryMB, profile.Core
+			// The profile is chosen by memory and fixes the cores, so gpucores must not
+			// refuse the pod while a placement is free.
+			coresreq = 0
 		}
 		// topology mode collects more candidates than it allocates, so a candidate is
 		// checked alone here and the chosen combination is checked as a whole below
@@ -1171,7 +1223,11 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 			klog.V(5).InfoS(common.CardInsufficientMemory, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "device total memory", dev.Totalmem, "device used memory", dev.Usedmem, "request memory", memreq)
 			continue
 		}
-		if dev.Totalcore-dev.Usedcores < coresreq {
+		insufficientCore := dev.Totalcore-dev.Usedcores < coresreq
+		if fits, static := mpsV3StaticSMsFit(pod, dev, allocated); static {
+			insufficientCore = !fits
+		}
+		if insufficientCore {
 			reason[common.CardInsufficientCore]++
 			klog.V(5).InfoS(common.CardInsufficientCore, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "device total core", dev.Totalcore, "device used core", dev.Usedcores, "request cores", coresreq)
 			continue
@@ -1207,7 +1263,9 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 		}
 
 		if k.Nums > 0 {
-			klog.V(5).InfoS("find fit device", "pod", klog.KObj(pod), "device", dev.ID)
+			if klogV := klog.V(5); klogV.Enabled() {
+				klogV.InfoS("find fit device", "pod", klog.KObj(pod), "device", dev.ID)
+			}
 			if !needTopology {
 				k.Nums--
 			}
@@ -1218,7 +1276,7 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 				Usedmem:   usedmem,
 				Usedcores: usedcores,
 			}
-			if dev.Mode == MpsV3Mode {
+			if UsesMPSV3Compute(dev) {
 				gpuSet, err := mpsV3ExistingGPUSet(dev, allocated)
 				if err != nil {
 					if !needTopology {
@@ -1236,6 +1294,7 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 				}
 			}
 			tmpDevs[k.Type] = append(tmpDevs[k.Type], entry)
+			usableCount++
 		}
 		if k.Nums == 0 && !needTopology {
 			klog.V(4).InfoS("device allocate success", "pod", klog.KObj(pod), "allocate device", tmpDevs)
@@ -1247,21 +1306,49 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 		}
 	}
 	if needTopology {
-		mpsCombinationFits := func(combo device.ContainerDevices) bool {
+		cgroupCombinationMismatch := func(combo device.ContainerDevices) string {
 			for i, chosen := range combo {
 				dev := byID[chosen.UUID]
-				if dev.Mode != MpsV3Mode {
+				if dev == nil || dev.Mode != CgroupMode {
 					continue
 				}
 				first := combo[0]
 				if first.Usedmem != chosen.Usedmem || first.Usedcores != chosen.Usedcores {
-					return false
+					if UsesMPSV3Compute(dev) {
+						return common.CardMPSV3Incompatible
+					}
+					return common.CardCgroupMemoryMismatch
+				}
+				if !UsesMPSV3Compute(dev) {
+					continue
 				}
 				if _, ok := mpsV3Fits(pod, dev, originReq, combo[:i], k.Coresreq, allocated); !ok {
-					return false
+					return common.CardMPSV3Incompatible
 				}
 			}
-			return true
+			return ""
+		}
+		cgroupCombinationFits := func(combo device.ContainerDevices) bool {
+			return cgroupCombinationMismatch(combo) == ""
+		}
+		recordTopologyComboFailure := func(combos []device.ContainerDevices) {
+			mismatch := ""
+			quotaFailed := false
+			for _, combo := range combos {
+				if why := cgroupCombinationMismatch(combo); why != "" {
+					mismatch = why
+					continue
+				}
+				if !fitQuotaForDevices(pod, combo, allocated, k.Type) {
+					quotaFailed = true
+				}
+			}
+			if mismatch != "" {
+				reason[mismatch]++
+			}
+			if quotaFailed || mismatch == "" {
+				reason[common.ResourceQuotaNotFit]++
+			}
 		}
 		if assertNuma(pod.GetAnnotations()) {
 			numaGroups := make(map[int]device.ContainerDevices)
@@ -1304,12 +1391,12 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 				if len(combinations) > 0 {
 					var quotaFit []device.ContainerDevices
 					for _, combo := range combinations {
-						if mpsCombinationFits(combo) && fitQuotaForDevices(pod, combo, allocated, k.Type) {
+						if cgroupCombinationFits(combo) && fitQuotaForDevices(pod, combo, allocated, k.Type) {
 							quotaFit = append(quotaFit, combo)
 						}
 					}
 					if len(quotaFit) == 0 {
-						reason[common.ResourceQuotaNotFit]++
+						recordTopologyComboFailure(combinations)
 						return false, tmpDevs, common.GenReason(reason, len(devices))
 					}
 					combination := computeBestCombination(nodeInfo, quotaFit, idle)
@@ -1329,7 +1416,11 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 				candidates = map[string]device.ContainerDevices{k.Type: distinct}
 			}
 			if len(candidates[k.Type]) == int(originReq) {
-				if !mpsCombinationFits(candidates[k.Type]) || !fitQuotaForDevices(pod, candidates[k.Type], allocated, k.Type) {
+				if mismatch := cgroupCombinationMismatch(candidates[k.Type]); mismatch != "" {
+					reason[mismatch]++
+					return false, tmpDevs, common.GenReason(reason, len(devices))
+				}
+				if !fitQuotaForDevices(pod, candidates[k.Type], allocated, k.Type) {
 					reason[common.ResourceQuotaNotFit]++
 					return false, tmpDevs, common.GenReason(reason, len(devices))
 				}
@@ -1353,12 +1444,12 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 					combinations := generateCombinations(request, candidates)
 					var validCombinations []device.ContainerDevices
 					for _, combo := range combinations {
-						if mpsCombinationFits(combo) && fitQuotaForDevices(pod, combo, allocated, k.Type) {
+						if cgroupCombinationFits(combo) && fitQuotaForDevices(pod, combo, allocated, k.Type) {
 							validCombinations = append(validCombinations, combo)
 						}
 					}
 					if len(validCombinations) == 0 {
-						reason[common.ResourceQuotaNotFit]++
+						recordTopologyComboFailure(combinations)
 						return false, tmpDevs, common.GenReason(reason, len(devices))
 					}
 					combination := computeBestCombination(nodeInfo, validCombinations, idle)
@@ -1370,11 +1461,29 @@ func (nv *NvidiaGPUDevices) fit(devices []*device.DeviceUsage, request device.Co
 			}
 		}
 	}
-	if len(tmpDevs[k.Type]) > 0 {
+	if !needTopology && numaPartialCount > 0 {
+		if usableCount >= int(originReq) {
+			reason[common.NumaNotFit] += numaPartialCount
+		} else if usableCount > 0 {
+			reason[common.AllocatedCardsInsufficientRequest] = usableCount
+			klog.V(5).InfoS(common.AllocatedCardsInsufficientRequest, "pod", klog.KObj(pod), "request", originReq, "allocated", usableCount)
+		}
+	}
+	if _, ok := reason[common.AllocatedCardsInsufficientRequest]; !ok && len(tmpDevs[k.Type]) > 0 {
 		reason[common.AllocatedCardsInsufficientRequest] = len(tmpDevs[k.Type])
 		klog.V(5).InfoS(common.AllocatedCardsInsufficientRequest, "pod", klog.KObj(pod), "request", originReq, "allocated", len(tmpDevs[k.Type]))
 	}
 	return false, tmpDevs, common.GenReason(reason, len(devices))
+}
+
+// PlacedRequestAnnotations are the MPS v3 request, which mpsV3Fits checks new
+// pods against and the device plugin allocates from.
+func (dev *NvidiaGPUDevices) PlacedRequestAnnotations() []string {
+	return MPSV3RequestAnnotations
+}
+
+func (dev *NvidiaGPUDevices) PlacedRequestLabels() []string {
+	return nil
 }
 
 func (dev *NvidiaGPUDevices) GetResourceNames() device.ResourceNames {

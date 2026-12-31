@@ -58,6 +58,9 @@ type IluvatarConfig struct {
 	ResourceCoreName   string `yaml:"resourceCoreName"`
 }
 
+// Enabled reports whether Iluvatar device initialization is enabled.
+func Enabled() bool { return enableIluvatar }
+
 func InitIluvatarDevice(config []IluvatarConfig) []*IluvatarDevices {
 	var devs []*IluvatarDevices
 	if !enableIluvatar {
@@ -93,7 +96,15 @@ func (dev *IluvatarDevices) MutateAdmission(ctr *corev1.Container, p *corev1.Pod
 	count, ok := ctr.Resources.Limits[corev1.ResourceName(dev.config.ResourceCountName)]
 	if ok {
 		if count.Value() > 1 {
-			ctr.Resources.Limits[corev1.ResourceName(dev.config.ResourceCoreName)] = *resource.NewQuantity(count.Value()*int64(100), resource.DecimalSI)
+			coreName := corev1.ResourceName(dev.config.ResourceCoreName)
+			cores := *resource.NewQuantity(count.Value()*int64(100), resource.DecimalSI)
+			ctr.Resources.Limits[coreName] = cores
+			// An extended resource needs equal requests and limits, and the
+			// API server's defaulting does not overwrite a request that the
+			// pod already carries, so keep an existing request in sync.
+			if _, exists := ctr.Resources.Requests[coreName]; exists {
+				ctr.Resources.Requests[coreName] = cores
+			}
 		}
 		hasEnv := false
 		for _, env := range ctr.Env {
@@ -132,11 +143,12 @@ func (dev *IluvatarDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo,
 	}
 	if len(nodedevices) == 0 {
 		klog.InfoS("no gpu device found", "node", n.Name, "device annotation", devEncoded)
-		return []*device.DeviceInfo{}, errors.New("no gpu found on node")
+		return []*device.DeviceInfo{}, nil
 	}
 
-	devDecoded := device.EncodeNodeDevices(nodedevices)
-	klog.V(5).InfoS("nodes device information", "node", n.Name, "nodedevices", devDecoded)
+	if klog.V(5).Enabled() {
+		klog.InfoS("nodes device information", "node", n.Name, "nodedevices", device.EncodeNodeDevices(nodedevices))
+	}
 	return nodedevices, nil
 }
 

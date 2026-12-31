@@ -71,7 +71,7 @@ func cceTopologyNodes() []*corev1.Node {
 // topologyTestScheduler returns a scheduler whose cached hierarchy is the CCE
 // fabric, with the tier labels flag pointed at it. It restores the configuration
 // when the test ends, so the tests stay independent of each other.
-func topologyTestScheduler(t *testing.T, nodes []*corev1.Node) *Scheduler {
+func topologyTestScheduler(t testing.TB, nodes []*corev1.Node) *Scheduler {
 	t.Helper()
 
 	originalLabels := config.TopologyTierLabels
@@ -169,6 +169,9 @@ func TestTopologyGroupKey(t *testing.T) {
 		{"kubeflow label", topologyPod(nil, map[string]string{"training.kubeflow.org/job-name": "train"}), "default/training.kubeflow.org/job-name/train"},
 		{"volcano label", topologyPod(nil, map[string]string{"volcano.sh/job-name": "train"}), "default/volcano.sh/job-name/train"},
 		{"pod group label", topologyPod(nil, map[string]string{util.PodGroupLabel: "train"}), "default/" + util.PodGroupLabel + "/train"},
+		{"jobset label", topologyPod(nil, map[string]string{"jobset.sigs.k8s.io/jobset-name": "train"}), "default/jobset.sigs.k8s.io/jobset-name/train"},
+		{"pod group wins over job-name", topologyPod(nil, map[string]string{util.PodGroupLabel: "gang", "job-name": "worker"}), "default/" + util.PodGroupLabel + "/gang"},
+		{"jobset wins over job-name", topologyPod(nil, map[string]string{"jobset.sigs.k8s.io/jobset-name": "train", "job-name": "worker"}), "default/jobset.sigs.k8s.io/jobset-name/train"},
 		{"controller reference", topologyPod(nil, nil), "default/Job/job-uid"},
 		{"annotation overrides the labels", topologyPod(map[string]string{util.TopologyGroupAnnotationKey: "explicit"}, map[string]string{"job-name": "train"}), "default/explicit"},
 		{"job label overrides the controller reference", topologyPod(nil, map[string]string{"job-name": "train"}), "default/job-name/train"},
@@ -184,6 +187,12 @@ func TestTopologyGroupKey(t *testing.T) {
 		})
 	}
 	assert.Empty(t, topologyGroupKey(nil))
+
+	podGroup := "train"
+	native := topologyPod(nil, map[string]string{"job-name": "worker"})
+	native.Spec.SchedulingGroup = &corev1.PodSchedulingGroup{PodGroupName: &podGroup}
+	assert.Equal(t, "default/"+util.PodGroupLabel+"/train", topologyGroupKey(native),
+		"native PodGroup membership must group jobs that only share a per-Job job-name")
 }
 
 // TestRebuildTopologyFromTierLabelsForPlacement covers the flag that turns the
@@ -480,6 +489,10 @@ func TestTopologyPlacedNodes(t *testing.T) {
 		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
 			Name: name, Namespace: "default", UID: types.UID(name),
 			Labels: map[string]string{"job-name": "train"},
+			Annotations: map[string]string{
+				util.TopologyModeAnnotationKey:        util.TopologyModeHard,
+				util.TopologyHighestTierAnnotationKey: "1",
+			},
 		}}
 		pod.Spec.NodeName = node
 		pod.Status.Phase = phase
@@ -501,7 +514,10 @@ func TestTopologyPlacedNodes(t *testing.T) {
 	// before the API server sees it as bound.
 	require.True(t, scheduler.podManager.AddPod(reserved, "node0", device.PodDevices{}))
 
-	require.Equal(t, []string{"node0", "node1"}, scheduler.topologyGroupPlacement(task, topologyGroupKey(task)))
+	nodes, members, _, placedPods := scheduler.topologyGroupPlacement(task, topologyGroupKey(task))
+	require.Equal(t, []string{"node0", "node1"}, nodes)
+	assert.Equal(t, 2, members)
+	assert.Len(t, placedPods, 2)
 
 	plan := scheduler.topologyPlanFor(task)
 	require.NotNil(t, plan)
@@ -515,8 +531,9 @@ func TestTopologyPlacedNodes(t *testing.T) {
 	terminating.DeletionTimestamp = &now
 	require.NoError(t, indexer.Add(terminating))
 	require.True(t, scheduler.podManager.AddPod(terminating, "node2", device.PodDevices{}))
-	require.Equal(t, []string{"node0", "node1"}, scheduler.topologyGroupPlacement(task, topologyGroupKey(task)),
-		"terminating siblings must not constrain the group")
+	nodes, members, _, _ = scheduler.topologyGroupPlacement(task, topologyGroupKey(task))
+	require.Equal(t, []string{"node0", "node1"}, nodes, "terminating siblings must not constrain the group")
+	assert.Equal(t, 2, members)
 }
 
 // TestTopologyPlanGating covers the cases where the plan must stay nil, which is

@@ -112,6 +112,7 @@ func (s *Scheduler) releaseOnSchedulingFailureLocked(oldPod, newPod *corev1.Pod)
 		delete(s.filterWrites, newPod.UID)
 		klog.InfoS("Released device reservation of a pod that was not bound",
 			"pod", klog.KObj(newPod), "node", pi.NodeID, "reason", "SchedulingFailed")
+		s.rollbackTopologyGangAdmission(newPod)
 	}
 	// Also when not cached, as on a replica that started after the Filter:
 	// the allocation is just as dead, so do not add it.
@@ -232,7 +233,7 @@ func releasedAllocationPatch(pod *corev1.Pod) ([]byte, error) {
 	type operation struct {
 		Op    string `json:"op"`
 		Path  string `json:"path"`
-		Value string `json:"value,omitempty"`
+		Value any    `json:"value,omitempty"`
 	}
 	annotation := func(key string) string {
 		return "/metadata/annotations/" + strings.NewReplacer("~", "~0", "/", "~1").Replace(key)
@@ -252,6 +253,9 @@ func releasedAllocationPatch(pod *corev1.Pod) ([]byte, error) {
 	)
 	if hasID {
 		ops = append(ops, operation{Op: "remove", Path: annotation(util.AllocationIDAnnotation)})
+	}
+	if _, ok := pod.Annotations[util.SuperpodAdmittedTotalAnnotation]; ok {
+		ops = append(ops, operation{Op: "remove", Path: annotation(util.SuperpodAdmittedTotalAnnotation)})
 	}
 	for _, key := range device.SupportDevices {
 		if _, ok := pod.Annotations[key]; ok {

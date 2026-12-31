@@ -29,6 +29,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
@@ -185,6 +186,14 @@ func PatchNodeAnnotationsWithContext(ctx context.Context, node *corev1.Node, ann
 }
 
 func PatchNodeStatusCapacity(node *corev1.Node, resources corev1.ResourceList) error {
+	return PatchNodeStatusCapacityWithContext(context.Background(), node, resources)
+}
+
+// PatchNodeStatusCapacityWithContext patches capacity and allocatable resources using ctx.
+func PatchNodeStatusCapacityWithContext(ctx context.Context, node *corev1.Node, resources corev1.ResourceList) error {
+	if node == nil {
+		return fmt.Errorf("node is nil")
+	}
 	if len(resources) == 0 {
 		return nil
 	}
@@ -213,7 +222,7 @@ func PatchNodeStatusCapacity(node *corev1.Node, resources corev1.ResourceList) e
 		return err
 	}
 	_, err = c.CoreV1().Nodes().
-		Patch(context.Background(), node.Name, k8stypes.MergePatchType, bytes, metav1.PatchOptions{}, "status")
+		Patch(ctx, node.Name, k8stypes.MergePatchType, bytes, metav1.PatchOptions{}, "status")
 	if err != nil {
 		klog.Infoln("resources=", resources)
 		klog.Infof("patch node status capacity %v failed, %v", node.Name, err)
@@ -243,6 +252,13 @@ func AllNonSidecarInitContainersSucceeded(pod *corev1.Pod) bool {
 }
 
 func PatchPodAnnotations(pod *corev1.Pod, annotations map[string]string) error {
+	return PatchPodAnnotationsAndDelete(pod, annotations)
+}
+
+// PatchPodAnnotationsAndDelete patches pod annotations with a JSON merge patch,
+// removing any keys listed in deleteKeys by encoding them as null. Keys present
+// in annotations take precedence over deleteKeys.
+func PatchPodAnnotationsAndDelete(pod *corev1.Pod, annotations map[string]string, deleteKeys ...string) error {
 	if pod == nil {
 		return fmt.Errorf("pod is nil")
 	}
@@ -252,9 +268,9 @@ func PatchPodAnnotations(pod *corev1.Pod, annotations map[string]string) error {
 		// pod can land on a different pod that later took the same name.
 		// Kubernetes rejects an update that changes the UID, so a mismatch
 		// fails the request instead of writing to the wrong object.
-		UID         k8stypes.UID      `json:"uid,omitempty"`
-		Annotations map[string]string `json:"annotations,omitempty"`
-		Labels      map[string]string `json:"labels,omitempty"`
+		UID         k8stypes.UID       `json:"uid,omitempty"`
+		Annotations map[string]*string `json:"annotations,omitempty"`
+		Labels      map[string]*string `json:"labels,omitempty"`
 	}
 	type patchPod struct {
 		Metadata patchMetadata `json:"metadata"`
@@ -262,11 +278,27 @@ func PatchPodAnnotations(pod *corev1.Pod, annotations map[string]string) error {
 
 	p := patchPod{}
 	p.Metadata.UID = pod.UID
-	p.Metadata.Annotations = annotations
-	label := make(map[string]string)
+	if len(annotations) > 0 || len(deleteKeys) > 0 {
+		patchAnnos := make(map[string]*string, len(annotations))
+		for k, v := range annotations {
+			patchAnnos[k] = &v
+		}
+		for _, k := range deleteKeys {
+			if _, exists := annotations[k]; !exists {
+				patchAnnos[k] = nil
+			}
+		}
+		p.Metadata.Annotations = patchAnnos
+	}
 	if v, ok := annotations[AssignedNodeAnnotations]; ok && v != "" {
-		label[AssignedNodeAnnotations] = v
-		p.Metadata.Labels = label
+		// A node name may be longer than a label value can be, and the API
+		// server would then refuse the whole patch. Such a pod names its node
+		// in the annotation only, and loses a label naming an earlier node.
+		var label *string
+		if len(content.IsLabelValue(v)) == 0 {
+			label = &v
+		}
+		p.Metadata.Labels = map[string]*string{AssignedNodeAnnotations: label}
 	}
 
 	bytes, err := json.Marshal(p)
@@ -346,6 +378,11 @@ func PatchNodeLabelsWithContext(ctx context.Context, node *corev1.Node, labels m
 
 // RemoveNodeLabels deletes the named labels from the node via a merge patch.
 func RemoveNodeLabels(node *corev1.Node, labelKeys ...string) error {
+	return RemoveNodeLabelsWithContext(context.Background(), node, labelKeys...)
+}
+
+// RemoveNodeLabelsWithContext allows callers to cancel a label removal on shutdown.
+func RemoveNodeLabelsWithContext(ctx context.Context, node *corev1.Node, labelKeys ...string) error {
 	if node == nil {
 		return fmt.Errorf("node is nil")
 	}
@@ -367,7 +404,7 @@ func RemoveNodeLabels(node *corev1.Node, labelKeys ...string) error {
 		return fmt.Errorf("kubernetes client is not initialized")
 	}
 	_, err = c.CoreV1().Nodes().
-		Patch(context.Background(), node.Name, k8stypes.MergePatchType, bytes, metav1.PatchOptions{})
+		Patch(ctx, node.Name, k8stypes.MergePatchType, bytes, metav1.PatchOptions{})
 	if err != nil {
 		klog.InfoS("remove node labels failed", "node", node.Name, "labelKeys", labelKeys, "err", err)
 	}
@@ -497,7 +534,7 @@ func SchedulerPolicyAnnotationError(pod *corev1.Pod) error {
 // defaultPolicy. An annotation that does not name a known policy is ignored
 // with a warning, so defaultPolicy stands.
 func GetGPUSchedulerPolicyByPod(defaultPolicy string, task *corev1.Pod) string {
-	// --gpu-scheduler-policy is a free-form string that nothing validates, so
+	// Startup validation of --gpu-scheduler-policy accepts padded tokens, so
 	// a padded cluster default reaches DeviceUsageList.Less the same way a
 	// padded annotation would.
 	userGPUPolicy := normalizeSchedulerPolicy(defaultPolicy)
@@ -552,13 +589,18 @@ func IsSidecarContainer(c *corev1.Container) bool {
 
 // EmitNodeWarningEvent emits a Warning event on the given Node with deduplication.
 func EmitNodeWarningEvent(node *corev1.Node, reason, message string, dedupWindow time.Duration) {
+	EmitNodeWarningEventWithContext(context.Background(), node, reason, message, dedupWindow)
+}
+
+// EmitNodeWarningEventWithContext emits a deduplicated warning until ctx is canceled.
+func EmitNodeWarningEventWithContext(ctx context.Context, node *corev1.Node, reason, message string, dedupWindow time.Duration) {
 	c := client.GetClient()
 	if c == nil {
 		klog.Warningf("cannot emit node event for %s: Kubernetes client not initialized", node.Name)
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	fieldSel := fmt.Sprintf(
 		"involvedObject.kind=Node,involvedObject.name=%s,involvedObject.uid=%s,reason=%s",
@@ -568,6 +610,9 @@ func EmitNodeWarningEvent(node *corev1.Node, reason, message string, dedupWindow
 		FieldSelector: fieldSel,
 	})
 	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		klog.Warningf("failed to list events for node %s: %v; will attempt create", node.Name, err)
 	}
 

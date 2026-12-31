@@ -30,6 +30,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"sort"
 	"strconv"
@@ -37,9 +38,12 @@ import (
 	"sync"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
+	listerscorev1 "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
 	"github.com/Project-HAMi/HAMi/pkg/device"
@@ -148,13 +152,16 @@ func (dev *RemoteGPUDevices) GetResourceNames() device.ResourceNames {
 	}
 }
 
-// CheckHealth always reports healthy and always asks for an update.
+// CheckHealth always reports healthy.
 //
 // The shared device.CheckHealth judges a node by the device resource in its
 // Allocatable. A client node runs no device plugin and so advertises none, and
 // the lupine fleet's own liveness is already covered by the pool refresh, so
 // using the shared check here would evict the whole pool.
-// CheckHealth reports an update only once the fleet has actually moved.
+//
+// It reports an update only once the fleet has moved since the node last took
+// a copy. A lupine server node forgets its copy, so it registers again when it
+// turns back into a client.
 //
 // Every client node is handed the same cluster-wide pool, so answering "yes"
 // unconditionally made register deep copy every card for every node in the
@@ -166,6 +173,10 @@ func (dev *RemoteGPUDevices) CheckHealth(_ string, n *corev1.Node) (bool, bool) 
 	rev := dev.pool.revision()
 	dev.seenMu.Lock()
 	defer dev.seenMu.Unlock()
+	if isLupineNode(n) {
+		delete(dev.seenRev, n.Name)
+		return true, false
+	}
 	if last, seen := dev.seenRev[n.Name]; seen && last == rev {
 		return true, false
 	}
@@ -206,8 +217,13 @@ func (dev *RemoteGPUDevices) GetNodeDevices(n corev1.Node) ([]*device.DeviceInfo
 // pod spec is replaced: neither the endpoint nor the cards are known until
 // placement.
 func (dev *RemoteGPUDevices) MutateAdmission(ctr *corev1.Container, pod *corev1.Pod) (bool, error) {
-	if _, ok := resourceValue(ctr, RemoteGPUResourceCount); !ok {
+	if _, found := resourceQuantity(ctr, RemoteGPUResourceCount); !found {
 		return false, nil
+	}
+	// The API server checks these quantities only after mutating admission,
+	// and accepts a whole number past int64 that the scheduler cannot read.
+	if _, _, err := requestedCards(ctr); err != nil {
+		return false, err
 	}
 	if err := armClientLibraries(ctr, pod); err != nil {
 		return false, err
@@ -260,15 +276,17 @@ func (dev *RemoteGPUDevices) MutateAdmission(ctr *corev1.Container, pod *corev1.
 }
 
 func (dev *RemoteGPUDevices) GenerateResourceRequests(ctr *corev1.Container) (device.ContainerDeviceRequest, error) {
-	count, ok := resourceValue(ctr, RemoteGPUResourceCount)
-	if !ok || count <= 0 {
+	// Admission rejects an invalid request. A pod admitted without the webhook
+	// is rejected here instead of being placed without a card.
+	count, memreq, err := requestedCards(ctr)
+	if err != nil {
+		klog.ErrorS(err, "invalid remotegpu request")
+		return device.ContainerDeviceRequest{}, err
+	}
+	if count == 0 {
 		// No device requested (or an explicit zero) is device-less, not
 		// invalid. See the nvidia backend.
 		return device.ContainerDeviceRequest{}, nil
-	}
-	var memreq int64
-	if mem, ok := resourceValue(ctr, RemoteGPUResourceMemory); ok && mem > 0 {
-		memreq = mem
 	}
 	return device.ContainerDeviceRequest{
 		Nums: count,
@@ -292,6 +310,12 @@ func (dev *RemoteGPUDevices) WaitForFleet(pod *corev1.Pod, rev uint64) {
 // FleetRevision changes whenever the lupine fleet does.
 func (dev *RemoteGPUDevices) FleetRevision() uint64 {
 	return dev.pool.revision()
+}
+
+// SetPodLister makes the pool read reservations from the scheduler's Pod
+// informer instead of listing every pod from the API server.
+func (dev *RemoteGPUDevices) SetPodLister(lister listerscorev1.PodLister, synced cache.InformerSynced) {
+	dev.pool.setPodLister(lister, synced)
 }
 
 func (dev *RemoteGPUDevices) PatchAnnotations(pod *corev1.Pod, annoinput *map[string]string, pd device.PodDevices) map[string]string {
@@ -345,6 +369,7 @@ func (dev *RemoteGPUDevices) PatchAnnotations(pod *corev1.Pod, annoinput *map[st
 		if ep, ok := dev.pool.assignEndpoint(serverOf(cards[0]), podKey(pod)); ok {
 			(*annoinput)[LupineServerAnno] = ep
 			(*annoinput)[ServerDevicesAnno] = strings.Join(physical, ",")
+			dev.pool.place(podKey(pod), placement{allocation: deviceStr, endpoint: ep, cards: (*annoinput)[ServerDevicesAnno]})
 			return *annoinput
 		}
 	}
@@ -384,6 +409,12 @@ func (dev *RemoteGPUDevices) ReleaseNodeLock(_ *corev1.Node, _ *corev1.Pod) erro
 // terminal scheduling failure.
 func (dev *RemoteGPUDevices) ReleaseReservation(pod *corev1.Pod) {
 	dev.pool.release(podUID(pod))
+}
+
+// UnpinReservation lets a booking pinned by ValidateReservedServer age out
+// again, from now if the pod bound.
+func (dev *RemoteGPUDevices) UnpinReservation(pod *corev1.Pod, bound bool) {
+	dev.pool.unpin(podKey(pod), bound)
 }
 
 // podUID is the identity a booking is filed under.
@@ -462,7 +493,7 @@ func (dev *RemoteGPUDevices) Fit(devices []*device.DeviceUsage, request device.C
 		requirements = podRequests
 	}
 
-	fit, tmpDevs, reason, contended := dev.tryFit(byServer, servers, request, requirements, pod, own)
+	fit, tmpDevs, reason, contended := dev.tryFit(byServer, servers, request, requirements, pod, own, allocated)
 	if !fit && contended {
 		// Only other pods stood in the way, and what they hold comes from a
 		// snapshot up to poolTTL old: a card freed moments ago still reads as
@@ -476,23 +507,19 @@ func (dev *RemoteGPUDevices) Fit(devices []*device.DeviceUsage, request device.C
 		// still needs a reason for it.
 		cards, _ := dev.pool.allocationSnapshot("")
 		if intact := dev.pool.matchingServers(selector, dev.serversStillWhole(byServer, servers, cards)); len(intact) > 0 {
-			fit, tmpDevs, reason, _ = dev.tryFit(byServer, intact, request, requirements, pod, own)
+			fit, tmpDevs, reason, _ = dev.tryFit(byServer, intact, request, requirements, pod, own, allocated)
 		}
 	}
 	if fit {
-		if !device.FitPodQuota(pod, allocated, RemoteGPUDevice, tmpDevs[request.Type]) {
-			klog.V(3).InfoS(common.ResourceQuotaNotFit, "pod", klog.KObj(pod), "devices", tmpDevs[request.Type])
-			return false, map[string]device.ContainerDevices{}, common.GenReason(map[string]int{common.ResourceQuotaNotFit: len(devices)}, len(devices))
-		}
 		return true, tmpDevs, ""
 	}
 	return false, tmpDevs, common.GenReason(reason, len(devices))
 }
 
 // ValidateReservedServer verifies that a reserved RemoteGPU allocation is
-// still booked and still belongs to a server selected by the Pod. Bind calls
-// this after Filter has recorded the allocation, before Kubernetes commits the
-// Pod to its node.
+// still booked and still belongs to a server selected by the Pod, and pins the
+// booking until UnpinReservation. Bind calls this after Filter has recorded the
+// allocation, before Kubernetes commits the Pod to its node.
 func (dev *RemoteGPUDevices) ValidateReservedServer(pod *corev1.Pod, allocated device.PodDevices) error {
 	selector, err := lupineServerSelector(pod)
 	if err != nil {
@@ -513,7 +540,7 @@ func (dev *RemoteGPUDevices) ValidateReservedServer(pod *corev1.Pod, allocated d
 	// The booking is what keeps the pod's cards from other pods until it is
 	// bound. One that ran out before Bind, after heldTTL, may have let another
 	// pod onto them, so the pod is fitted again instead.
-	if !dev.pool.booked(podKey(pod)) {
+	if !dev.pool.pin(podKey(pod)) {
 		return fmt.Errorf("the RemoteGPU booking for this pod has expired before Bind")
 	}
 	return nil
@@ -576,12 +603,12 @@ func PodRequestsRemoteGPU(pod *corev1.Pod) bool {
 		return false
 	}
 	for i := range pod.Spec.InitContainers {
-		if count, found := resourceValue(&pod.Spec.InitContainers[i], RemoteGPUResourceCount); found && count > 0 {
+		if count, _ := resourceValue(&pod.Spec.InitContainers[i], RemoteGPUResourceCount); count > 0 {
 			return true
 		}
 	}
 	for i := range pod.Spec.Containers {
-		if count, found := resourceValue(&pod.Spec.Containers[i], RemoteGPUResourceCount); found && count > 0 {
+		if count, _ := resourceValue(&pod.Spec.Containers[i], RemoteGPUResourceCount); count > 0 {
 			return true
 		}
 	}
@@ -705,6 +732,8 @@ type cardState struct {
 	// pod hold, which the request may share without limit on users.
 	others cardUsage
 	own    share
+	// mutex is set when the pod runs under the mutex GPU scheduler policy.
+	mutex bool
 }
 
 func (c cardState) usedMem() int64 {
@@ -722,6 +751,8 @@ func (c cardState) check(request device.ContainerDeviceRequest) (reason string, 
 	case !c.d.Health:
 		return common.CardNotHealth, false
 	case c.others.foreign:
+		return common.ExclusiveDeviceAllocateConflict, true
+	case c.mutex && c.others.users > 0:
 		return common.ExclusiveDeviceAllocateConflict, true
 	case request.Memreq > 0 && c.d.Totalmem < request.Memreq:
 		return common.CardInsufficientMemory, false
@@ -792,7 +823,7 @@ func pick(cards []cardState, request device.ContainerDeviceRequest, reason map[s
 // tryFit picks the server and cards the request should come from. It reads
 // pool reservations, so the same call can answer differently before and after
 // a refresh.
-func (dev *RemoteGPUDevices) tryFit(byServer map[string][]*device.DeviceUsage, servers []string, request device.ContainerDeviceRequest, requirements []phasedRequest, pod *corev1.Pod, own map[string]share) (bool, map[string]device.ContainerDevices, map[string]int, bool) {
+func (dev *RemoteGPUDevices) tryFit(byServer map[string][]*device.DeviceUsage, servers []string, request device.ContainerDeviceRequest, requirements []phasedRequest, pod *corev1.Pod, own map[string]share, allocated *device.PodDevices) (bool, map[string]device.ContainerDevices, map[string]int, bool) {
 	tmpDevs := map[string]device.ContainerDevices{}
 	reason := map[string]int{}
 	contended := false
@@ -812,6 +843,7 @@ func (dev *RemoteGPUDevices) tryFit(byServer map[string][]*device.DeviceUsage, s
 		picked []int // the cards this container gets
 		usable int   // cards that could serve it
 	}
+	isMutex := util.PolicyContains(util.GetGPUSchedulerPolicyByPod(device.GPUSchedulerPolicy, pod), util.GPUSchedulerPolicyMutex)
 	candidates := make([]candidate, 0, len(servers))
 	for _, server := range servers {
 		if !whole[server] {
@@ -828,7 +860,7 @@ func (dev *RemoteGPUDevices) tryFit(byServer map[string][]*device.DeviceUsage, s
 			cur.Index, cur.Count, cur.Totalmem, cur.Totalcore = lc.Index, lc.Count, lc.Devmem, lc.Devcore
 			cur.Health = d.Health && lc.Health
 			d = &cur
-			st := cardState{d: d, others: holders[d.ID], own: own[d.ID]}
+			st := cardState{d: d, others: holders[d.ID], own: own[d.ID], mutex: isMutex}
 			// The node's usage view covers pods on this client node, which the
 			// pool counts too, plus this pod's earlier containers. Taking the
 			// larger of the two views never counts a pod twice.
@@ -856,16 +888,22 @@ func (dev *RemoteGPUDevices) tryFit(byServer map[string][]*device.DeviceUsage, s
 	sort.SliceStable(candidates, func(i, j int) bool {
 		return candidates[i].usable < candidates[j].usable
 	})
-	if len(candidates) == 0 {
-		return false, tmpDevs, reason, contended
+	for _, c := range candidates {
+		// Whole-card grants charge the server's actual card memory.
+		grants := make(device.ContainerDevices, 0, len(c.picked))
+		for _, i := range c.picked {
+			grants = append(grants, grant(c.cards[i], request))
+		}
+		if !device.FitPodQuota(pod, allocated, RemoteGPUDevice, grants) {
+			reason[common.ResourceQuotaNotFit] += len(c.picked)
+			continue
+		}
+		tmpDevs[request.Type] = grants
+		klog.V(4).InfoS("remotegpu: allocated from a lupine server",
+			"pod", klog.KObj(pod), "server", c.server, "cards", request.Nums, "shared", shareable(request))
+		return true, tmpDevs, reason, contended
 	}
-	c := candidates[0]
-	for _, i := range c.picked {
-		tmpDevs[request.Type] = append(tmpDevs[request.Type], grant(c.cards[i], request))
-	}
-	klog.V(4).InfoS("remotegpu: allocated from a lupine server",
-		"pod", klog.KObj(pod), "server", c.server, "cards", request.Nums, "shared", shareable(request))
-	return true, tmpDevs, reason, contended
+	return false, tmpDevs, reason, contended
 }
 
 // podFits reports whether the server can serve every container request of the
@@ -896,20 +934,51 @@ func podFits(cards []cardState, requests []phasedRequest) (fits, contended bool)
 	return true, false
 }
 
-// resourceValue reads a resource from limits, falling back to requests.
-func resourceValue(ctr *corev1.Container, name string) (int64, bool) {
+// resourceQuantity reads a resource from limits, falling back to requests.
+func resourceQuantity(ctr *corev1.Container, name string) (resource.Quantity, bool) {
 	if name == "" || ctr == nil {
-		return 0, false
+		return resource.Quantity{}, false
 	}
 	v, ok := ctr.Resources.Limits[corev1.ResourceName(name)]
 	if !ok {
 		v, ok = ctr.Resources.Requests[corev1.ResourceName(name)]
 	}
-	if !ok {
-		return 0, false
+	return v, ok
+}
+
+// resourceValue reads a resource from limits, falling back to requests, as a
+// whole number between 0 and MaxInt64. A missing resource is 0. AsInt64 is not
+// enough: it refuses 1000m and 9223372036854775807, which are whole numbers.
+func resourceValue(ctr *corev1.Container, name string) (int64, error) {
+	v, ok := resourceQuantity(ctr, name)
+	if !ok || v.Sign() == 0 {
+		return 0, nil
 	}
-	n, ok := v.AsInt64()
-	return n, ok
+	// A value scaled by 10^19 or more is past MaxInt64. Refusing it before
+	// Cmp keeps an exponent such as 1e1000000 from a costly rescale.
+	whole := v.Sign() > 0 && v.AsDec().Scale() >= -18
+	var n int64
+	if whole {
+		n = v.Value()
+		whole = v.Cmp(*resource.NewQuantity(n, resource.DecimalSI)) == 0
+	}
+	if !whole {
+		return 0, fmt.Errorf("%s %s is not a whole number between 0 and %d", name, v.String(), int64(math.MaxInt64))
+	}
+	return n, nil
+}
+
+// requestedCards reads a container's RemoteGPU count and per-card memory.
+// Memory is read only with a positive count; zero memory means no limit.
+func requestedCards(ctr *corev1.Container) (count, memory int64, err error) {
+	count, err = resourceValue(ctr, RemoteGPUResourceCount)
+	if err == nil && count > 0 {
+		memory, err = resourceValue(ctr, RemoteGPUResourceMemory)
+	}
+	if err != nil {
+		return 0, 0, &device.ErrInvalidDeviceRequest{Container: ctr.Name, Device: "remotegpu", Reason: err.Error()}
+	}
+	return count, memory, nil
 }
 
 // rejectForeignWorkloadIdentity refuses a workload identity admission would
